@@ -16,6 +16,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::{
+    address_cache::PeerAddressCache,
     monitor::Monitor,
     pals::{Pal, PalProfile, Pals},
 };
@@ -55,10 +56,11 @@ struct MeetingTicket {
 enum MeetingMessage {
     Request {
         secret_hex: String,
+        endpoint_addr: EndpointAddr,
         profile: PalProfile,
     },
     Offer {
-        endpoint_id: EndpointId,
+        endpoint_addr: EndpointAddr,
         profile: PalProfile,
     },
     Commit,
@@ -71,8 +73,10 @@ enum MeetingMessage {
 #[derive(Debug)]
 struct MeetingProtocol {
     local_endpoint_id: EndpointId,
+    local_endpoint_addr: EndpointAddr,
     local_profile: PalProfile,
     pals: Arc<RwLock<Pals>>,
+    address_cache: Arc<RwLock<PeerAddressCache>>,
     runtime: Arc<Mutex<MeetingRuntime>>,
     monitor: Monitor,
 }
@@ -80,8 +84,10 @@ struct MeetingProtocol {
 impl MeetingService {
     pub async fn start(
         local_endpoint_id: EndpointId,
+        local_endpoint_addr: EndpointAddr,
         local_profile: PalProfile,
         pals: Arc<RwLock<Pals>>,
+        address_cache: Arc<RwLock<PeerAddressCache>>,
         uses: u64,
         monitor: Monitor,
     ) -> Result<Self> {
@@ -105,8 +111,10 @@ impl MeetingService {
             .context("failed to bind relay-only meeting endpoint")?;
         let protocol = MeetingProtocol {
             local_endpoint_id,
+            local_endpoint_addr,
             local_profile,
             pals: pals.clone(),
+            address_cache,
             runtime: runtime.clone(),
             monitor,
         };
@@ -171,6 +179,7 @@ pub async fn join(
     local_endpoint_id: EndpointId,
     local_profile: PalProfile,
     pals: Arc<RwLock<Pals>>,
+    address_cache: Arc<RwLock<PeerAddressCache>>,
     monitor: Monitor,
 ) -> Result<()> {
     let ticket = decode_ticket(ticket)?;
@@ -187,6 +196,7 @@ pub async fn join(
             local_endpoint_id,
             local_profile,
             pals,
+            address_cache,
             monitor,
         ),
     )
@@ -200,6 +210,7 @@ async fn join_inner(
     local_endpoint_id: EndpointId,
     local_profile: PalProfile,
     pals: Arc<RwLock<Pals>>,
+    address_cache: Arc<RwLock<PeerAddressCache>>,
     monitor: Monitor,
 ) -> Result<()> {
     let connection = endpoint
@@ -218,20 +229,22 @@ async fn join_inner(
         &mut send,
         &MeetingMessage::Request {
             secret_hex: hex::encode(ticket.secret),
+            endpoint_addr: endpoint.addr(),
             profile: local_profile,
         },
     )
     .await?;
 
     let offer = receive_message(&mut receive).await?;
-    let (remote_endpoint_id, remote_profile) = match offer {
+    let (remote_endpoint_addr, remote_profile) = match offer {
         MeetingMessage::Offer {
-            endpoint_id,
+            endpoint_addr,
             profile,
-        } => (endpoint_id, profile),
+        } => (endpoint_addr, profile),
         MeetingMessage::Rejected { reason } => bail!("meeting rejected: {reason}"),
         _ => bail!("unexpected response from meeting endpoint"),
     };
+    let remote_endpoint_id = remote_endpoint_addr.id;
     if remote_endpoint_id == local_endpoint_id {
         bail!("cannot add your own endpoint as a Pal");
     }
@@ -241,6 +254,13 @@ async fn join_inner(
         endpoint_id: remote_endpoint_id,
         profile: remote_profile,
     })?;
+    if let Ok(now) = unix_now() {
+        address_cache.write().await.merge_from_addr(
+            &remote_endpoint_id,
+            &remote_endpoint_addr,
+            now,
+        )?;
+    }
 
     send_message(&mut send, &MeetingMessage::Commit).await?;
     send.finish()?;
@@ -309,13 +329,29 @@ impl MeetingProtocol {
 
         let remote_id = connection.remote_id();
         let request = receive_message(&mut receive).await?;
-        let (secret_hex, remote_profile) = match request {
+        let (secret_hex, remote_endpoint_addr, remote_profile) = match request {
             MeetingMessage::Request {
                 secret_hex,
+                endpoint_addr,
                 profile,
-            } => (secret_hex, profile),
+            } => (secret_hex, endpoint_addr, profile),
             _ => bail!("expected meeting request"),
         };
+        let remote_endpoint_id = remote_endpoint_addr.id;
+        if remote_endpoint_id != remote_id {
+            bail!("the advertised endpoint ID does not match the authenticated peer");
+        }
+        if remote_endpoint_id == self.local_endpoint_id {
+            send_message(
+                &mut send,
+                &MeetingMessage::Rejected {
+                    reason: "cannot meet your own endpoint".to_owned(),
+                },
+            )
+            .await?;
+            send.finish()?;
+            return Ok(());
+        }
         remote_profile.validate()?;
 
         let Some(secret) = decode_secret(&secret_hex) else {
@@ -337,22 +373,10 @@ impl MeetingProtocol {
         }
         *reserved = true;
 
-        if remote_id == self.local_endpoint_id {
-            send_message(
-                &mut send,
-                &MeetingMessage::Rejected {
-                    reason: "cannot meet your own endpoint".to_owned(),
-                },
-            )
-            .await?;
-            send.finish()?;
-            return Ok(());
-        }
-
         send_message(
             &mut send,
             &MeetingMessage::Offer {
-                endpoint_id: self.local_endpoint_id,
+                endpoint_addr: self.local_endpoint_addr.clone(),
                 profile: self.local_profile.clone(),
             },
         )
@@ -363,10 +387,12 @@ impl MeetingProtocol {
         })
         .await?;
 
-        self.commit(remote_id, remote_profile).await?;
+        self.commit(remote_endpoint_id, remote_endpoint_addr, remote_profile)
+            .await?;
         *committed = true;
         send_message(&mut send, &MeetingMessage::Complete).await?;
         send.finish()?;
+        connection.closed().await;
         Ok(())
     }
 
@@ -387,7 +413,12 @@ impl MeetingProtocol {
         runtime.active_sessions = runtime.active_sessions.saturating_sub(1);
     }
 
-    async fn commit(&self, remote_id: EndpointId, profile: PalProfile) -> Result<()> {
+    async fn commit(
+        &self,
+        remote_id: EndpointId,
+        remote_addr: EndpointAddr,
+        profile: PalProfile,
+    ) -> Result<()> {
         let mut runtime = self.runtime.lock().await;
         if runtime.expires_at <= unix_now()? {
             bail!("meeting ticket expired before confirmation");
@@ -397,6 +428,10 @@ impl MeetingProtocol {
             endpoint_id: remote_id,
             profile,
         })?;
+        self.address_cache
+            .write()
+            .await
+            .merge_from_addr(&remote_id, &remote_addr, unix_now()?)?;
 
         runtime.remaining_uses -= 1;
         runtime.active_sessions = runtime.active_sessions.saturating_sub(1);

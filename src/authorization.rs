@@ -1,18 +1,23 @@
 use std::sync::Arc;
 
 use iroh::{
-    EndpointAddr, EndpointId,
+    EndpointAddr, EndpointId, TransportAddr,
     endpoint::{AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks, Side},
 };
 use n0_future::StreamExt;
 use tokio::sync::RwLock;
 
-use crate::{monitor::Monitor, pals::Pals};
+use crate::{
+    address_cache::{PeerAddressCache, unix_now},
+    monitor::Monitor,
+    pals::Pals,
+};
 
 #[derive(Debug)]
 pub struct AuthorizationHook {
     local_endpoint_id: EndpointId,
     pals: Arc<RwLock<Pals>>,
+    address_cache: Arc<RwLock<PeerAddressCache>>,
     allowed_alpns: Vec<Vec<u8>>,
     monitor: Monitor,
 }
@@ -21,12 +26,14 @@ impl AuthorizationHook {
     pub fn new(
         local_endpoint_id: EndpointId,
         pals: Arc<RwLock<Pals>>,
+        address_cache: Arc<RwLock<PeerAddressCache>>,
         allowed_alpns: Vec<Vec<u8>>,
         monitor: Monitor,
     ) -> Self {
         Self {
             local_endpoint_id,
             pals,
+            address_cache,
             allowed_alpns,
             monitor,
         }
@@ -46,7 +53,6 @@ impl AuthorizationHook {
         if alpn == crate::meeting::ALPN {
             return None;
         }
-
         if !self.allowed_alpns.iter().any(|allowed| allowed == alpn) {
             return Some("unauthorized ALPN");
         }
@@ -138,10 +144,30 @@ impl EndpointHooks for AuthorizationHook {
             }
         }
 
+        if alpn != crate::meeting::ALPN && self.pals.read().await.contains(&remote_id) {
+            let mut addrs = Vec::new();
+            for path in connection.paths().iter() {
+                if let TransportAddr::Ip(addr) = path.remote_addr() {
+                    addrs.push(*addr);
+                }
+            }
+            if let Ok(now) = unix_now() {
+                if let Err(error) = self
+                    .address_cache
+                    .write()
+                    .await
+                    .merge_from_paths(&remote_id, &addrs, now)
+                {
+                    self.monitor.log(format!(
+                        "failed to update address cache remote={remote_id} error={error:#}"
+                    ));
+                }
+            }
+        }
+
         if self.monitor.is_active() {
             Self::watch_paths(connection, self.monitor.clone());
         }
         AfterHandshakeOutcome::Accept
     }
 }
-
