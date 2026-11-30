@@ -1,0 +1,1572 @@
+//! File transfer between Pals (milestone 1: driven from the CLI).
+//!
+//! The bytes move with iroh-blobs; this module is the glue around it.
+//!
+//! * **Main store**: one persistent iroh-blobs `FsStore` that only knows the files WE share
+//!   (hashes and hash trees, never copies of the files). Files are identified by their
+//!   BLAKE3 hash, and data is verified while it streams in.
+//! * **Sharing** (sender): `share` hashes the file and registers an *offer*. With
+//!   `ImportMode::TryReference` the store points at your original file instead of copying
+//!   it, so the file must stay where it is, unchanged, while it is shared.
+//! * **Offer**: a small description (id, hash, size, name). On the CLI it travels as a
+//!   copy/paste *ticket* that also says who made it. In the next milestone the same `Offer`
+//!   will travel inside a chat frame instead.
+//! * **Gate** (sender): the blobs protocol is open to Pals only (see `AuthorizationHook`).
+//!   On top of that, `offer_gate` answers a request only if its hash belongs to an active
+//!   offer, so `unshare` really stops the sharing.
+//! * **Downloading** (receiver): `get` runs a background task. Each download gets its own
+//!   small temporary store, placed so that the finished file can be MOVED (renamed, not
+//!   copied) into place: inside the app's own `partial` folder when the destination is on
+//!   the same disk, otherwise in a hidden `.pal2pal-<id>` folder next to the destination
+//!   (a rename can't cross disks, and a copy would be slow and need twice the space).
+//!   The temporary folder is deleted when the download completes. Interrupted downloads
+//!   resume automatically, because the temporary store keeps every verified chunk: run
+//!   `get` again with the same ticket and destination folder.
+//! * **No duplicates**: the same file (same hash) can't be offered twice, and can't be
+//!   downloaded twice at the same time.
+//! * **Relay limit**: public relays are shared infrastructure, so a file bigger than
+//!   `RELAY_MAX_BYTES` only moves over a DIRECT connection. Both sides enforce this: before
+//!   the transfer (after giving iroh a few seconds to find a direct path) and during it (a
+//!   direct connection that falls back to a relay is cut). Whoever refuses closes the
+//!   connection with an application code and a plain-text reason, and the other side shows
+//!   that reason to its user. The same mechanism explains other refusals ("not shared any
+//!   more", "the file changed").
+//! * **Download folder**: files go to the Downloads folder unless the user picks a folder.
+//!   The current folder is never used (an app started from a shortcut can have
+//!   `C:\Windows\System32` as its current folder), and the folder is tested for write access
+//!   BEFORE the download starts.
+//!   Set `PAL2PAL_DOWNLOAD_DIR` to override it, or `PAL2PAL_BLOB_STORE_DIR` to override the
+//!   blob store location. Relative override paths are resolved from the user's home folder.
+//!
+//! In the main store, tags are how the store knows what to keep: `offer/<id>` protects a
+//! shared file's hash data while it is shared, and everything untagged is garbage-collected.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use iroh::{
+    Endpoint, EndpointId,
+    endpoint::{Connection, ConnectionError, QuicTransportConfig, VarInt},
+    protocol::{AcceptError, ProtocolHandler},
+};
+use iroh_blobs::{
+    BlobFormat, BlobsProtocol, Hash, HashAndFormat,
+    api::{
+        blobs::{AddPathOptions, ExportMode, ExportOptions, ImportMode},
+        remote::GetProgressItem,
+    },
+    provider::events::{AbortReason, EventMask, EventSender, ProviderMessage, RequestMode},
+    store::{
+        GcConfig,
+        fs::{FsStore, options::Options},
+    },
+};
+use n0_future::StreamExt;
+use rand::RngExt;
+use serde::{Deserialize, Serialize};
+use tokio::{sync::RwLock, task::AbortHandle};
+
+use crate::{
+    address_cache::{PalAddressBuilder, PeerAddressCache, unix_now},
+    monitor::Monitor,
+    pals::Pals,
+};
+
+/// Random 16-byte id of an offer.
+pub type OfferId = [u8; 16];
+
+/// Prefix of the copy/paste form of an offer (just a sanity check when parsing).
+const TICKET_PREFIX: &str = "offer1";
+const MAX_TICKET_LEN: usize = 4096;
+/// How long to wait for the sender before giving up on connecting.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often the store removes data that no tag protects any more.
+const GC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Longest file name we create on disk (in characters).
+const MAX_NAME_LEN: usize = 200;
+const BLOB_STORE_DIR_ENV: &str = "PAL2PAL_BLOB_STORE_DIR";
+const DOWNLOAD_DIR_ENV: &str = "PAL2PAL_DOWNLOAD_DIR";
+
+/// Largest file allowed over a relay. Public relays are shared infrastructure, so bigger
+/// files must go over a direct connection.
+pub const RELAY_MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// iroh usually starts on a relay and switches to a direct path a moment later. For files
+/// over the limit we wait this long for that switch before treating the connection as
+/// relayed, and a direct connection that falls back to a relay for this long is cut.
+const DIRECT_PATH_GRACE: Duration = Duration::from_secs(10);
+/// How often the connection's current path is looked at.
+const PATH_POLL: Duration = Duration::from_millis(500);
+
+// When we refuse a transfer we close the connection with one of these application codes
+// and a short human-readable reason, so the other side can tell its user exactly why.
+const CLOSE_NOT_SHARED: u32 = 0x7001;
+const CLOSE_FILE_CHANGED: u32 = 0x7002;
+const CLOSE_RELAY_LIMIT: u32 = 0x7003;
+/// The range of codes above, as the other side sees them.
+const REFUSAL_CODES: std::ops::RangeInclusive<u64> = 0x7001..=0x70ff;
+/// QUIC limits the size of a close reason; stay well below it.
+const MAX_REASON_LEN: usize = 180;
+
+// ---------------------------------------------------------------------------
+// Offers
+// ---------------------------------------------------------------------------
+
+/// "Here is a file you can ask me for."
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Offer {
+    pub id: OfferId,
+    /// BLAKE3 hash of the file's content: its identity.
+    pub hash: Hash,
+    /// File size in bytes. Only a hint: the receiver trusts the hash, not this number.
+    pub size: u64,
+    /// File name as the sender sees it. Untrusted: always run it through `sanitize_file_name`.
+    pub name: String,
+}
+
+/// An offer plus who made it: the copy/paste form used on the CLI.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct OfferTicket {
+    pub from: EndpointId,
+    pub offer: Offer,
+}
+
+impl OfferTicket {
+    /// `offer1` followed by the hex of the postcard-encoded ticket.
+    pub fn encode(&self) -> String {
+        let bytes = postcard::to_allocvec(self).expect("a ticket always serializes");
+        format!("{TICKET_PREFIX}{}", hex::encode(bytes))
+    }
+
+    pub fn decode(text: &str) -> Result<Self> {
+        let text = text.trim();
+        if text.len() > MAX_TICKET_LEN {
+            bail!("offer ticket is too long");
+        }
+        let hex_part = text
+            .strip_prefix(TICKET_PREFIX)
+            .ok_or_else(|| anyhow!("not an offer ticket (it should start with {TICKET_PREFIX})"))?;
+        let bytes = hex::decode(hex_part).context("offer ticket is not valid hex")?;
+        postcard::from_bytes(&bytes).context("offer ticket is damaged or from a different version")
+    }
+}
+
+/// An offer we made, as kept in the registry.
+#[derive(Clone, Debug)]
+pub struct OutgoingOffer {
+    pub offer: Offer,
+    /// The original file (the store references it in place).
+    pub path: PathBuf,
+    /// Name of the store tag that keeps the file alive while it is shared.
+    tag: String,
+    /// Size and modification time when we hashed it. The file is shared in place, so before
+    /// serving it we check that it is still what we hashed.
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl OutgoingOffer {
+    fn file_unchanged(&self) -> bool {
+        std::fs::metadata(&self.path).is_ok_and(|meta| {
+            meta.is_file() && meta.len() == self.len && meta.modified().ok() == self.modified
+        })
+    }
+}
+
+/// All active offers. Shared with the gate task, which checks every incoming request.
+type Offers = Arc<Mutex<HashMap<OfferId, OutgoingOffer>>>;
+
+// ---------------------------------------------------------------------------
+// Downloads
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadState {
+    /// Created, not connected yet.
+    Starting,
+    /// Bytes are arriving.
+    Downloading,
+    /// Everything arrived and was verified; moving it into place.
+    Exporting,
+    Completed,
+    Failed(String),
+}
+
+impl DownloadState {
+    /// Still running (as opposed to finished or failed)?
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Starting | Self::Downloading | Self::Exporting)
+    }
+}
+
+/// One download, as shown by the `transfers` command.
+#[derive(Clone, Debug)]
+pub struct DownloadInfo {
+    pub id: u64,
+    pub from: EndpointId,
+    pub offer: Offer,
+    pub dest: PathBuf,
+    /// Bytes we have so far (includes data from earlier attempts).
+    pub done: u64,
+    pub state: DownloadState,
+    /// Lets `shutdown` stop the background task.
+    abort: Option<AbortHandle>,
+}
+
+// ---------------------------------------------------------------------------
+// The service
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct TransferService {
+    endpoint: Endpoint,
+    pals: Arc<RwLock<Pals>>,
+    address_cache: Arc<RwLock<PeerAddressCache>>,
+    monitor: Monitor,
+    store: FsStore,
+    /// The blobs protocol handler wrapped with our relay policy and refusal reporting.
+    protocol: TransferProtocol,
+    /// Where files go when the user doesn't pick a folder.
+    download_dir: PathBuf,
+    /// Where temporary download stores go when the destination is on the same disk.
+    partial_root: PathBuf,
+    /// Files we are sharing.
+    offers: Offers,
+    /// Every download since the app started, by transfer id.
+    downloads: Mutex<BTreeMap<u64, DownloadInfo>>,
+    next_transfer_id: AtomicU64,
+}
+
+impl TransferService {
+    /// Opens (or creates) the blob store in `store_dir` and prepares the protocol handler.
+    pub async fn start(
+        endpoint: Endpoint,
+        pals: Arc<RwLock<Pals>>,
+        address_cache: Arc<RwLock<PeerAddressCache>>,
+        monitor: Monitor,
+        store_dir: &Path,
+    ) -> Result<Arc<Self>> {
+        tokio::fs::create_dir_all(store_dir)
+            .await
+            .with_context(|| format!("cannot create {}", store_dir.display()))?;
+
+        let mut options = Options::new(store_dir);
+        options.gc = Some(GcConfig {
+            interval: GC_INTERVAL,
+            add_protected: None,
+        });
+        let store = FsStore::load_with_opts(store_dir.join("blobs.db"), options)
+            .await
+            .context("cannot open the blob store")?;
+
+        // Offers live in memory only (for now), so tags left by a previous run protect
+        // files nobody can ask for any more. Drop them.
+        store.tags().delete_prefix("offer/").await?;
+        // Earlier versions downloaded into this store and protected the data with `dl/`
+        // tags. Downloads live next to their destination now, so release that old data too.
+        store.tags().delete_prefix("dl/").await?;
+
+        // Sibling of the main store folder: `<app folder>/partial/<download id>`.
+        let partial_root = store_dir.parent().unwrap_or(store_dir).join("partial");
+        tokio::fs::create_dir_all(&partial_root)
+            .await
+            .with_context(|| format!("cannot create {}", partial_root.display()))?;
+
+        let offers: Offers = Arc::new(Mutex::new(HashMap::new()));
+        let download_dir = default_download_dir(store_dir.parent().unwrap_or(store_dir))?;
+
+        let connections: Connections = Arc::default();
+        let blobs = BlobsProtocol::new(
+            &store,
+            Some(offer_gate(
+                offers.clone(),
+                connections.clone(),
+                monitor.clone(),
+            )),
+        );
+        let protocol = TransferProtocol {
+            inner: blobs,
+            connections,
+            monitor: monitor.clone(),
+        };
+
+        Ok(Arc::new(Self {
+            endpoint,
+            pals,
+            address_cache,
+            monitor,
+            store,
+            protocol,
+            download_dir,
+            partial_root,
+            offers,
+            downloads: Mutex::new(BTreeMap::new()),
+            next_transfer_id: AtomicU64::new(1),
+        }))
+    }
+
+    /// The handler to register on the Router under `iroh_blobs::ALPN`.
+    pub fn protocol(&self) -> TransferProtocol {
+        self.protocol.clone()
+    }
+
+    /// Where files are saved when the user doesn't choose a folder.
+    pub fn download_dir(&self) -> &Path {
+        &self.download_dir
+    }
+
+    /// Stops running downloads (called on app shutdown, before the Router closes the store).
+    pub fn shutdown(&self) {
+        for download in lock(&self.downloads).values_mut() {
+            if let Some(abort) = download.abort.take() {
+                abort.abort();
+            }
+            // An aborted task can't update its own state, so do it here. Run `get` again
+            // with the same ticket to resume.
+            if download.state.is_active() {
+                download.state = DownloadState::Failed("stopped".to_owned());
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Sender side
+    // -----------------------------------------------------------------------
+
+    /// Offers a file to the Pals. Hashing a big file takes a while.
+    pub async fn share(&self, path: &Path) -> Result<OfferTicket> {
+        let path = std::path::absolute(path)
+            .with_context(|| format!("invalid path {}", path.display()))?;
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        if !meta.is_file() {
+            bail!(
+                "{} is not a file (folders are not supported yet)",
+                path.display()
+            );
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| anyhow!("{} has no file name", path.display()))?;
+
+        // Cheap early check, before spending time hashing: this exact path is already shared.
+        if let Some(existing) = self.offer_for_path(&path) {
+            bail!(
+                "{} is already shared (offer {}); `unshare` it first",
+                path.display(),
+                short_id(&existing)
+            );
+        }
+
+        // Hash the file. The store keeps a reference to it instead of copying it.
+        // The named tag protects it from garbage collection until we `unshare`.
+        let id = new_offer_id();
+        let tag = offer_tag(&id);
+        let content = self
+            .store
+            .blobs()
+            .add_path_with_opts(AddPathOptions {
+                path: path.clone(),
+                format: BlobFormat::Raw,
+                mode: ImportMode::TryReference,
+            })
+            .with_named_tag(&tag)
+            .await
+            .with_context(|| format!("failed to hash {}", path.display()))?;
+        let hashed_meta = match tokio::fs::metadata(&path).await {
+            Ok(meta) => meta,
+            Err(error) => {
+                self.store.tags().delete(&tag).await?;
+                return Err(error).with_context(|| format!("cannot read {}", path.display()));
+            }
+        };
+        if hashed_meta.len() != meta.len() {
+            self.store.tags().delete(&tag).await?;
+            bail!("{} changed size while it was being shared", path.display());
+        }
+
+        let offer = Offer {
+            id,
+            hash: content.hash,
+            size: hashed_meta.len(),
+            name,
+        };
+
+        // The same content must not be offered twice, even from a different path or under
+        // a different name. Checking and inserting under one lock keeps this airtight.
+        let duplicate = {
+            let mut offers = lock(&self.offers);
+            let existing = offers
+                .values()
+                .find(|existing| existing.offer.hash == offer.hash)
+                .map(|existing| existing.offer.id);
+            if existing.is_none() {
+                offers.insert(
+                    id,
+                    OutgoingOffer {
+                        offer: offer.clone(),
+                        path: path.clone(),
+                        tag: tag.clone(),
+                        len: hashed_meta.len(),
+                        modified: hashed_meta.modified().ok(),
+                    },
+                );
+            }
+            existing
+        };
+        if let Some(existing) = duplicate {
+            // The tag we just made is redundant; the existing offer keeps the data alive.
+            self.store.tags().delete(&tag).await?;
+            bail!(
+                "this file is already shared (offer {}); `unshare` it first",
+                short_id(&existing)
+            );
+        }
+
+        self.monitor.log(format!(
+            "transfer shared offer={} hash={} size={} path={}",
+            hex::encode(id),
+            offer.hash,
+            offer.size,
+            path.display()
+        ));
+        Ok(OfferTicket {
+            from: self.endpoint.id(),
+            offer,
+        })
+    }
+
+    /// Our active offers, oldest first is not guaranteed.
+    pub fn offers(&self) -> Vec<OutgoingOffer> {
+        lock(&self.offers).values().cloned().collect()
+    }
+
+    /// Stops sharing an offer. `id_prefix` is the start of its hex id (as printed by `offers`).
+    /// New requests are refused right away. A transfer that is already running is not
+    /// interrupted yet; that comes with the chat integration.
+    pub async fn unshare(&self, id_prefix: &str) -> Result<OutgoingOffer> {
+        let prefix = id_prefix.trim().to_ascii_lowercase();
+        if prefix.is_empty() {
+            bail!("usage: unshare <offer-id>");
+        }
+        let removed = {
+            let mut offers = lock(&self.offers);
+            let matches: Vec<OfferId> = offers
+                .keys()
+                .filter(|id| hex::encode(id).starts_with(&prefix))
+                .copied()
+                .collect();
+            match matches.as_slice() {
+                [] => bail!("no active offer starts with '{prefix}'"),
+                [id] => offers.remove(id).expect("id came from the map"),
+                _ => bail!("'{prefix}' matches several offers; type more of the id"),
+            }
+        };
+        // Releasing the tag lets the store reclaim the data (it only ever references your
+        // original file; it never deletes it).
+        self.store.tags().delete(&removed.tag).await?;
+        self.monitor.log(format!(
+            "transfer unshared offer={}",
+            hex::encode(removed.offer.id)
+        ));
+        Ok(removed)
+    }
+
+    fn offer_for_path(&self, path: &Path) -> Option<OfferId> {
+        lock(&self.offers)
+            .values()
+            .find(|offer| offer.path == path)
+            .map(|offer| offer.offer.id)
+    }
+
+    // -----------------------------------------------------------------------
+    // Receiver side
+    // -----------------------------------------------------------------------
+
+    /// Starts downloading an offer in the background. Returns the transfer id.
+    /// `dest` is a folder or a file path (a relative one is relative to the download folder);
+    /// without it the file goes in the download folder.
+    pub async fn get(self: &Arc<Self>, ticket: OfferTicket, dest: Option<&Path>) -> Result<u64> {
+        let OfferTicket { from, offer } = ticket;
+        if from == self.endpoint.id() {
+            bail!("that is your own offer");
+        }
+        if !self.pals.read().await.contains(&from) {
+            bail!("the sender is not an authorized Pal (use `meet` first)");
+        }
+        let dest = resolve_destination(dest, &offer.name, &self.download_dir)?;
+        check_destination_allowed(&dest)?;
+        // Find out NOW if the folder can't be written, not after downloading everything.
+        ensure_writable(dest.parent().unwrap_or(&self.download_dir)).await?;
+
+        // Register the download. Everything that must not happen twice is checked in the
+        // same critical section as the insert, so two `get`s can't both slip through.
+        let id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut downloads = lock(&self.downloads);
+            for other in downloads.values().filter(|d| d.state.is_active()) {
+                if other.offer.hash == offer.hash {
+                    bail!(
+                        "this file is already being downloaded (transfer #{})",
+                        other.id
+                    );
+                }
+                if other.dest == dest {
+                    bail!(
+                        "transfer #{} is already writing to {}",
+                        other.id,
+                        dest.display()
+                    );
+                }
+            }
+            downloads.insert(
+                id,
+                DownloadInfo {
+                    id,
+                    from,
+                    offer: offer.clone(),
+                    dest: dest.clone(),
+                    done: 0,
+                    state: DownloadState::Starting,
+                    abort: None,
+                },
+            );
+        }
+
+        let service = self.clone();
+        let task = tokio::spawn(async move { service.run_download(id).await });
+        if let Some(download) = lock(&self.downloads).get_mut(&id) {
+            download.abort = Some(task.abort_handle());
+        }
+        Ok(id)
+    }
+
+    /// A snapshot of all downloads, for the `transfers` command.
+    pub fn downloads(&self) -> Vec<DownloadInfo> {
+        lock(&self.downloads).values().cloned().collect()
+    }
+
+    /// Background task of one download: runs it and records how it ended.
+    async fn run_download(self: Arc<Self>, id: u64) {
+        let Some(info) = lock(&self.downloads).get(&id).cloned() else {
+            return;
+        };
+        let result = self.download(&info).await;
+
+        let (state, line) = match result {
+            Ok(saved_to) => (
+                DownloadState::Completed,
+                format!(
+                    "Transfer #{id} complete: {} -> {}",
+                    info.offer.name,
+                    saved_to.display()
+                ),
+            ),
+            Err(error) => (
+                DownloadState::Failed(format!("{error:#}")),
+                format!(
+                    "Transfer #{id} failed: {error:#}\n(run `get` with the same ticket to resume)"
+                ),
+            ),
+        };
+        self.update_download(id, |download| {
+            if state == DownloadState::Completed {
+                download.done = download.offer.size;
+            }
+            download.state = state;
+        });
+        self.monitor.log(format!("transfer {line}"));
+        println!("\n{line}");
+    }
+
+    /// Downloads the file next to its destination, then moves it into place.
+    /// Returns the path the file was finally saved to.
+    async fn download(&self, info: &DownloadInfo) -> Result<PathBuf> {
+        let content = HashAndFormat {
+            hash: info.offer.hash,
+            format: BlobFormat::Raw,
+        };
+
+        // The last step is a rename, which is instant only if the store and destination
+        // are on the same disk (see `partial_dir_for`).
+        let folder = info
+            .dest
+            .parent()
+            .ok_or_else(|| anyhow!("{} has no folder", info.dest.display()))?;
+        tokio::fs::create_dir_all(folder)
+            .await
+            .with_context(|| format!("cannot create {}", folder.display()))?;
+        let partial_dir = partial_dir_for(&self.partial_root, &info.dest, &info.offer.hash);
+        tokio::fs::create_dir_all(&partial_dir)
+            .await
+            .with_context(|| format!("cannot create {}", partial_dir.display()))?;
+        #[cfg(windows)]
+        if partial_dir.parent() == Some(folder) {
+            hide_folder(&partial_dir).await?;
+        }
+        let partial = open_partial_store(&partial_dir).await?;
+
+        let result = self.fetch_and_move(&partial, info, content).await;
+
+        // Closing the store flushes any verified chunks so a later `get` can resume.
+        let result = match (
+            result,
+            partial
+                .shutdown()
+                .await
+                .context("cannot close the temporary download store"),
+        ) {
+            (Ok(path), Ok(())) => Ok(path),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(close_error)) => Err(error.context(format!(
+                "also failed to close the temporary download store: {close_error:#}"
+            ))),
+        };
+        if result.is_ok() {
+            if let Err(error) = tokio::fs::remove_dir_all(&partial_dir).await {
+                self.monitor.log(format!(
+                    "transfer could not remove {}: {error}",
+                    partial_dir.display()
+                ));
+            }
+        }
+        result
+    }
+
+    /// The two steps of a download: fetch what's missing, then move the file into place.
+    async fn fetch_and_move(
+        &self,
+        partial: &FsStore,
+        info: &DownloadInfo,
+        content: HashAndFormat,
+    ) -> Result<PathBuf> {
+        // What do we already have from an earlier attempt? Only the rest gets requested.
+        let local = partial.remote().local(content).await?;
+        let already = local.local_bytes();
+        self.monitor.log(format!(
+            "transfer #{} start hash={} already_have={already}",
+            info.id, info.offer.hash
+        ));
+        self.update_download(info.id, |d| {
+            d.state = DownloadState::Downloading;
+            d.done = already;
+        });
+
+        if !local.is_complete() {
+            let connection = self.dial(info.from).await?;
+
+            // Big files must not go over a relay. iroh often starts on a relay and switches
+            // to a direct path a moment later, so give it time before deciding.
+            let big = info.offer.size > RELAY_MAX_BYTES;
+            if big && !wait_for_direct(&connection, DIRECT_PATH_GRACE).await {
+                let reason = relay_limit_reason(&info.offer.name, info.offer.size);
+                // Closing with a reason is how the sender finds out why we hung up.
+                close_with_reason(&connection, CLOSE_RELAY_LIMIT, &reason);
+                bail!("not downloading: {reason}");
+            }
+            let started = tokio::time::Instant::now();
+            let path = path_snapshot(&connection);
+            self.monitor.log(format!(
+                "transfer #{} fetching path={:?} rtt={:?}",
+                info.id, path.kind, path.rtt
+            ));
+
+            let mut progress = partial.remote().fetch(connection.clone(), content).stream();
+            let pull = async {
+                let mut finished = false;
+                let mut last_reported_bytes = 0u64;
+                while let Some(item) = progress.next().await {
+                    match item {
+                        // Bytes received by THIS request; throttle updates to every 256 KiB to avoid lock contention.
+                        GetProgressItem::Progress(bytes) => {
+                            if bytes == 0 || bytes.saturating_sub(last_reported_bytes) >= 256 * 1024 {
+                                last_reported_bytes = bytes;
+                                self.update_download(info.id, |d| d.done = already + bytes);
+                            }
+                        }
+                        GetProgressItem::Done(_) => {
+                            finished = true;
+                            break;
+                        }
+                        GetProgressItem::Error(error) => {
+                            // If the sender hung up on purpose it said why: show that
+                            // instead of a generic error.
+                            return Err(match peer_refusal(&connection).await {
+                                Some(reason) => {
+                                    anyhow!("the sender stopped the transfer: {reason}")
+                                }
+                                None => anyhow::Error::new(error).context("download interrupted"),
+                            });
+                        }
+                    }
+                }
+                if finished {
+                    Ok(())
+                } else {
+                    Err(anyhow!("download ended early"))
+                }
+            };
+            if big {
+                // Also watch the path DURING the transfer: if a direct connection falls
+                // back to a relay for too long, stop.
+                tokio::select! {
+                    result = pull => result?,
+                    _ = relay_trip(&connection, DIRECT_PATH_GRACE) => {
+                        let reason = relay_limit_reason(&info.offer.name, info.offer.size);
+                        close_with_reason(&connection, CLOSE_RELAY_LIMIT, &reason);
+                        bail!("transfer stopped: {reason}");
+                    }
+                }
+            } else {
+                pull.await?;
+            }
+
+            // A speed line for the monitor, with the path and round-trip time: this is what
+            // tells you whether a slow transfer is a network or a configuration problem.
+            let secs = started.elapsed().as_secs_f64().max(0.001);
+            let fetched = info.offer.size.saturating_sub(already);
+            let path = path_snapshot(&connection);
+            self.monitor.log(format!(
+                "transfer #{} fetched {} in {secs:.1}s = {}/s, path={:?} rtt={:?}",
+                info.id,
+                format_size(fetched),
+                format_size((fetched as f64 / secs) as u64),
+                path.kind,
+                path.rtt
+            ));
+        }
+
+        self.update_download(info.id, |d| {
+            d.state = DownloadState::Exporting;
+            d.done = d.offer.size;
+        });
+        // Export to a sibling staging file, then rename it into its final name so a
+        // partially written file is never visible at the destination.
+        let target = unique_path(info.dest.clone());
+        let mut part = target.clone().into_os_string();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        match tokio::fs::remove_file(&part).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot remove {}", part.display()));
+            }
+        }
+        partial
+            .blobs()
+            .export_with_opts(ExportOptions {
+                hash: info.offer.hash,
+                mode: ExportMode::TryReference,
+                target: part.clone(),
+            })
+            .await
+            .with_context(|| format!("cannot write {}", part.display()))?;
+        tokio::fs::rename(&part, &target)
+            .await
+            .with_context(|| format!("cannot move the file to {}", target.display()))?;
+        self.update_download(info.id, |d| d.dest = target.clone());
+
+        Ok(target)
+    }
+
+    /// Opens a connection to a Pal for the blobs protocol.
+    async fn dial(&self, remote: EndpointId) -> Result<Connection> {
+        let pal = self
+            .pals
+            .read()
+            .await
+            .get(&remote)
+            .cloned()
+            .ok_or_else(|| anyhow!("the sender is no longer an authorized Pal"))?;
+        let addr = PalAddressBuilder::build(&pal, &*self.address_cache.read().await, unix_now()?);
+        let connecting = self.endpoint.connect(addr, iroh_blobs::ALPN);
+        tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+            .await
+            .map_err(|_| anyhow!("timed out connecting to the sender (are they online?)"))?
+            .context("could not connect to the sender")
+    }
+
+    fn update_download(&self, id: u64, change: impl FnOnce(&mut DownloadInfo)) {
+        if let Some(download) = lock(&self.downloads).get_mut(&id) {
+            change(download);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relay policy and refusals
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathKind {
+    Direct,
+    Relay,
+    /// No path selected yet (the connection is still being set up).
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PathSnapshot {
+    pub(crate) kind: PathKind,
+    pub(crate) rtt: Option<Duration>,
+}
+
+/// What kind of path is the connection using right now?
+///
+/// This is the only place that touches iroh's multipath API. Note it reads the SELECTED
+/// path: after hole-punching iroh keeps the relay path open as a standby, so "is any
+/// path a relay" would wrongly report relayed.
+pub(crate) fn path_snapshot(connection: &Connection) -> PathSnapshot {
+    // iroh 1.x: `paths()` is a list. On iroh 0.98 it is a watcher instead: use
+    // `connection.paths().get()` there (with `use iroh::Watcher;`).
+    let paths = connection.paths();
+    match paths.iter().find(|path| path.is_selected()) {
+        Some(path) => PathSnapshot {
+            kind: if path.is_relay() {
+                PathKind::Relay
+            } else {
+                PathKind::Direct
+            },
+            rtt: Some(path.rtt()),
+        },
+        None => PathSnapshot {
+            kind: PathKind::Unknown,
+            rtt: None,
+        },
+    }
+}
+
+/// Waits until the connection uses a direct path. False if it still doesn't after `grace`
+/// (relay, or no path decided yet: we refuse when in doubt, to protect the relays).
+async fn wait_for_direct(connection: &Connection, grace: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        if path_snapshot(connection).kind == PathKind::Direct {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(PATH_POLL).await;
+    }
+}
+
+/// Completes once the connection has been on a relay for `grace` in a row. If the
+/// connection closes first it returns immediately.
+async fn relay_trip(connection: &Connection, grace: Duration) {
+    let mut relayed_since: Option<tokio::time::Instant> = None;
+    loop {
+        match path_snapshot(connection).kind {
+            PathKind::Relay => {
+                let since = *relayed_since.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= grace {
+                    return;
+                }
+            }
+            PathKind::Direct => relayed_since = None,
+            PathKind::Unknown => {}
+        }
+        tokio::select! {
+            _ = connection.closed() => return,
+            _ = tokio::time::sleep(PATH_POLL) => {}
+        }
+    }
+}
+
+/// Sender side: while a big file is being served, cut the connection if it ends up on a relay.
+async fn relay_guard(connection: Connection, name: String, size: u64, monitor: Monitor) {
+    tokio::select! {
+        _ = relay_trip(&connection, DIRECT_PATH_GRACE) => {
+            let reason = relay_limit_reason(&name, size);
+            monitor.log(format!("transfer cut a relayed transfer: {reason}"));
+            println!("\ntransfer: stopped sending: {reason}");
+            close_with_reason(&connection, CLOSE_RELAY_LIMIT, &reason);
+        }
+        _ = connection.closed() => {}
+    }
+}
+
+/// One sentence that works whichever side says it.
+fn relay_limit_reason(name: &str, size: u64) -> String {
+    format!(
+        "'{}' is {} and files over {} can't be sent over a relay; no direct connection was available",
+        clip_name(name),
+        format_size(size),
+        format_size(RELAY_MAX_BYTES)
+    )
+}
+
+fn clip_name(name: &str) -> String {
+    name.chars().take(40).collect()
+}
+
+/// Closes the connection and tells the other side why (see the `CLOSE_*` codes).
+fn close_with_reason(connection: &Connection, code: u32, reason: &str) {
+    let reason: String = reason.chars().take(MAX_REASON_LEN).collect();
+    connection.close(code.into(), reason.as_bytes());
+}
+
+/// If the other side closed the connection on purpose, with one of our codes, its reason.
+fn refusal_text(error: &ConnectionError) -> Option<String> {
+    let ConnectionError::ApplicationClosed(close) = error else {
+        return None;
+    };
+    REFUSAL_CODES
+        .contains(&u64::from(close.error_code))
+        .then(|| String::from_utf8_lossy(&close.reason).into_owned())
+}
+
+/// Waits briefly for the connection to be closed and returns the other side's reason, if
+/// it gave one.
+async fn peer_refusal(connection: &Connection) -> Option<String> {
+    let error = tokio::time::timeout(Duration::from_secs(1), connection.closed())
+        .await
+        .ok()?;
+    refusal_text(&error)
+}
+
+struct Refusal {
+    code: u32,
+    reason: String,
+}
+
+impl Refusal {
+    fn new(code: u32, reason: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// May this request be served? Ok(Some(..)) means yes, and the (name, size) is of a big
+/// file whose connection must be watched for the rest of the transfer.
+async fn judge_request(
+    offers: &Offers,
+    connection: Option<&Connection>,
+    hash: Hash,
+    is_blob: bool,
+) -> Result<Option<(String, u64)>, Refusal> {
+    // Only plain single-file requests for the hash of an active offer are answered.
+    let offer = if is_blob {
+        lock(offers)
+            .values()
+            .find(|offer| offer.offer.hash == hash)
+            .cloned()
+    } else {
+        None
+    };
+    let Some(offer) = offer else {
+        return Err(Refusal::new(
+            CLOSE_NOT_SHARED,
+            "this file is not being shared (any more)",
+        ));
+    };
+    // The file is shared in place; make sure it is still what we hashed.
+    if !offer.file_unchanged() {
+        return Err(Refusal::new(
+            CLOSE_FILE_CHANGED,
+            format!(
+                "'{}' was changed or moved after it was shared; the sender must share it again",
+                clip_name(&offer.offer.name)
+            ),
+        ));
+    }
+    if offer.offer.size <= RELAY_MAX_BYTES {
+        return Ok(None);
+    }
+    match connection {
+        Some(connection) if wait_for_direct(connection, DIRECT_PATH_GRACE).await => {
+            Ok(Some((offer.offer.name, offer.offer.size)))
+        }
+        _ => Err(Refusal::new(
+            CLOSE_RELAY_LIMIT,
+            relay_limit_reason(&offer.offer.name, offer.offer.size),
+        )),
+    }
+}
+
+/// The blobs connections that are open right now, by iroh-blobs' connection id (which is
+/// the connection's QUIC `stable_id`). The gate needs the connection itself to look at its
+/// path and to close it with a reason.
+type Connections = Arc<Mutex<HashMap<u64, Connection>>>;
+
+/// Decides, for every incoming request, whether it may be served. Runs for the whole life
+/// of the app. Refusals close the connection with a code and a reason.
+fn offer_gate(offers: Offers, connections: Connections, monitor: Monitor) -> EventSender {
+    let mask = EventMask {
+        // Ask us about every get request.
+        get: RequestMode::Intercept,
+        // Batch requests could sidestep the hash check, so refuse them outright.
+        get_many: RequestMode::Disabled,
+        // Push and observe requests stay disabled: Pals can't write into our store.
+        ..EventMask::DEFAULT
+    };
+    let (events, mut requests) = EventSender::channel(32, mask);
+    tokio::spawn(async move {
+        while let Some(message) = requests.recv().await {
+            let ProviderMessage::GetRequestReceived(request) = message else {
+                continue;
+            };
+            let (offers, connections, monitor) =
+                (offers.clone(), connections.clone(), monitor.clone());
+            // Each request is judged in its own task: waiting for a direct path can take
+            // seconds and must not hold up other requests.
+            tokio::spawn(async move {
+                let connection = lock(&connections).get(&request.connection_id).cloned();
+                let hash = request.request.hash;
+                let is_blob = request.request.ranges.is_blob();
+                match judge_request(&offers, connection.as_ref(), hash, is_blob).await {
+                    Ok(watch) => {
+                        request.tx.send(Ok(())).await.ok();
+                        if let (Some((name, size)), Some(connection)) = (watch, connection) {
+                            tokio::spawn(relay_guard(connection, name, size, monitor));
+                        }
+                    }
+                    Err(refusal) => {
+                        let who = connection
+                            .as_ref()
+                            .map(|c| short_endpoint(&c.remote_id()))
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        monitor.log(format!(
+                            "transfer refused a request from {who}: {}",
+                            refusal.reason
+                        ));
+                        println!(
+                            "\ntransfer: refused a request from {who}: {}",
+                            refusal.reason
+                        );
+                        // Close first, so the other side sees our reason rather than a
+                        // generic stream error.
+                        if let Some(connection) = &connection {
+                            close_with_reason(connection, refusal.code, &refusal.reason);
+                        }
+                        request.tx.send(Err(AbortReason::Permission)).await.ok();
+                    }
+                }
+            });
+        }
+    });
+    events
+}
+
+/// The blobs protocol handler, wrapped so that we get to see every incoming connection
+/// (for the gate above) and can report why a peer hung up on us.
+#[derive(Clone, Debug)]
+pub struct TransferProtocol {
+    inner: BlobsProtocol,
+    connections: Connections,
+    monitor: Monitor,
+}
+
+impl ProtocolHandler for TransferProtocol {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let id = connection.stable_id() as u64;
+        lock(&self.connections).insert(id, connection.clone());
+        let result = self.inner.accept(connection.clone()).await;
+        lock(&self.connections).remove(&id);
+
+        // The other side may have hung up on purpose and said why (for example: "that file
+        // is too big for a relay"). Make sure our user hears about it.
+        if let Some(reason) = peer_refusal(&connection).await {
+            let line = format!(
+                "transfer: {} stopped a transfer: {reason}",
+                short_endpoint(&connection.remote_id())
+            );
+            self.monitor.log(line.clone());
+            println!("\n{line}");
+        }
+        result
+    }
+
+    async fn shutdown(&self) {
+        self.inner.shutdown().await;
+    }
+}
+
+/// Configures QUIC flow control windows. Pass to `Endpoint::builder(..)`.
+///
+/// Kept conservative (512 KiB receive window) to prevent `noq-proto` stream buffer gap limits
+/// from triggering during loss/out-of-order bursts on older dependencies.
+pub fn quic_transport_config() -> QuicTransportConfig {
+    const KIB: u32 = 1024;
+    const MIB: u32 = 1024 * KIB;
+    const STREAM_WINDOW: u32 = 1 * MIB;
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
+        .send_window(4 * u64::from(STREAM_WINDOW))
+        .build()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Locks a mutex, ignoring poisoning (a panic elsewhere shouldn't take the app down).
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// First 8 characters of an endpoint id, enough to recognise a Pal in a log line.
+fn short_endpoint(id: &EndpointId) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+fn new_offer_id() -> OfferId {
+    let mut id = [0u8; 16];
+    rand::rng().fill(&mut id[..]);
+    id
+}
+
+fn offer_tag(id: &OfferId) -> String {
+    format!("offer/{}", hex::encode(id))
+}
+
+/// Where a download's temporary store goes. Reusing the hash-derived name lets `get`
+/// resume after an interruption when given the same ticket and destination folder.
+fn partial_dir_for(partial_root: &Path, dest: &Path, hash: &Hash) -> PathBuf {
+    let id = hex::encode(&hash.as_bytes()[..6]);
+    if same_volume(partial_root, dest) {
+        partial_root.join(id)
+    } else {
+        let folder = dest.parent().unwrap_or_else(|| Path::new("."));
+        folder.join(format!(".pal2pal-{id}"))
+    }
+}
+
+/// When the volume cannot be determined, use the destination's folder so the final move
+/// cannot cross volumes.
+fn same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let device = |path: &Path| std::fs::metadata(path).ok().map(|meta| meta.dev());
+        matches!((device(a), device(b)), (Some(x), Some(y)) if x == y)
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let drive = |path: &Path| match std::path::absolute(path).ok()?.components().next()? {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    Some(letter.to_ascii_uppercase())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        matches!((drive(a), drive(b)), (Some(x), Some(y)) if x == y)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+#[cfg(windows)]
+async fn hide_folder(dir: &Path) -> Result<()> {
+    use std::process::Stdio;
+    let status = tokio::process::Command::new("attrib")
+        .arg("+h")
+        .arg(dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .with_context(|| format!("cannot hide {}", dir.display()))?;
+    if !status.success() {
+        bail!("cannot hide {}", dir.display());
+    }
+    Ok(())
+}
+
+async fn open_partial_store(dir: &Path) -> Result<FsStore> {
+    tokio::fs::create_dir_all(dir)
+        .await
+        .with_context(|| format!("cannot create {}", dir.display()))?;
+    FsStore::load_with_opts(dir.join("download.db"), Options::new(dir))
+        .await
+        .context("cannot open the temporary download store")
+}
+
+/// First 8 hex characters of an offer id: enough to tell offers apart on screen.
+pub fn short_id(id: &OfferId) -> String {
+    hex::encode(&id[..4])
+}
+
+/// "1.5 GiB", "300 KiB", ...
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Where the blob store lives by default.
+/// TODO: if the app already has a data folder (where the identity and Pals are saved), use it here.
+pub fn default_store_dir() -> Result<PathBuf> {
+    if let Some(path) = configured_directory(BLOB_STORE_DIR_ENV)? {
+        return Ok(path);
+    }
+
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    base.map(|base| base.join("Pal2pal").join("blobs"))
+        .ok_or_else(|| anyhow!("cannot determine a data folder for the blob store"))
+}
+
+/// Where files are saved when the user doesn't pick a folder: the Downloads folder.
+///
+/// Never the current folder: an app started from a shortcut without a "Start in" folder, or
+/// with "Run as administrator", has `C:\Windows\System32` as its current folder.
+/// `dirs` asks Windows for the real Downloads folder (people move it, e.g. into OneDrive).
+pub fn default_download_dir(app_dir: &Path) -> Result<PathBuf> {
+    Ok(configured_directory(DOWNLOAD_DIR_ENV)?.unwrap_or_else(|| {
+        dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+            .unwrap_or_else(|| app_dir.join("downloads"))
+    }))
+}
+
+fn configured_directory(variable: &str) -> Result<Option<PathBuf>> {
+    let Some(value) = std::env::var_os(variable) else {
+        return Ok(None);
+    };
+    resolve_configured_directory(PathBuf::from(value), variable, dirs::home_dir()).map(Some)
+}
+
+fn resolve_configured_directory(
+    path: PathBuf,
+    variable: &str,
+    home: Option<PathBuf>,
+) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        bail!("{variable} must not be empty");
+    }
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    let home =
+        home.ok_or_else(|| anyhow!("cannot resolve relative {variable} without a home directory"))?;
+    Ok(home.join(path))
+}
+
+/// Works out the full path to write to. `dest` may be a folder, a file path, or nothing;
+/// a relative one is relative to the download folder, never to the current folder.
+/// Existing files are never overwritten.
+fn resolve_destination(
+    dest: Option<&Path>,
+    offered_name: &str,
+    download_dir: &Path,
+) -> Result<PathBuf> {
+    let file_name = sanitize_file_name(offered_name);
+    let looks_like_folder =
+        |path: &Path| path.is_dir() || path.to_string_lossy().ends_with(['/', '\\']);
+
+    match dest {
+        None => Ok(unique_path(download_dir.join(file_name))),
+        Some(path) => {
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                download_dir.join(path)
+            };
+            if looks_like_folder(&path) {
+                Ok(unique_path(path.join(file_name)))
+            } else if path.exists() {
+                bail!("{} already exists", path.display());
+            } else {
+                Ok(path)
+            }
+        }
+    }
+}
+
+/// Refuses folders no download should ever go to. (Without this, an app running as
+/// administrator would happily write into the Windows folder.)
+fn check_destination_allowed(dest: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+        if lower(dest).starts_with(lower(Path::new(&root))) {
+            bail!("refusing to download into the Windows folder; choose another folder");
+        }
+    }
+    let _ = dest;
+    Ok(())
+}
+
+/// Checks that we can create files in `folder` (creating it if needed) by writing and
+/// deleting a tiny test file.
+async fn ensure_writable(folder: &Path) -> Result<()> {
+    tokio::fs::create_dir_all(folder)
+        .await
+        .with_context(|| format!("cannot create {}", folder.display()))?;
+    let probe = folder.join(format!(
+        ".pal2pal-write-test-{}",
+        hex::encode(new_offer_id())
+    ));
+    tokio::fs::File::create(&probe).await.with_context(|| {
+        format!(
+            "cannot write to {} (pick another folder with `get <ticket> <folder>`)",
+            folder.display()
+        )
+    })?;
+    tokio::fs::remove_file(&probe)
+        .await
+        .with_context(|| format!("cannot remove write test file {}", probe.display()))?;
+    Ok(())
+}
+
+/// `name.ext` if free, otherwise `name (1).ext`, `name (2).ext`, ...
+fn unique_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let extension = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    (1..)
+        .map(|n| folder.join(format!("{stem} ({n}){extension}")))
+        .find(|candidate| !candidate.exists())
+        .expect("an unbounded range always yields a free name")
+}
+
+/// Turns a name received from the network into a safe single file name: no folders,
+/// no characters Windows rejects, no reserved device names (CON, NUL, ...).
+pub fn sanitize_file_name(name: &str) -> String {
+    // Keep only the last path component, whichever separator the sender's system uses.
+    let last = name
+        .rsplit(|c| c == '/' || c == '\\')
+        .find(|part| !part.trim().is_empty())
+        .unwrap_or("");
+
+    let cleaned: String = last
+        .chars()
+        .scan(0, |units, c| {
+            let c = match c {
+                '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+                c if c.is_control() => '_',
+                c => c,
+            };
+            let len = c.len_utf16();
+            if *units + len > MAX_NAME_LEN {
+                return None;
+            }
+            *units += len;
+            Some(c)
+        })
+        .collect();
+    // Windows silently drops trailing dots and spaces, so don't create them.
+    let cleaned = cleaned.trim_end_matches(['.', ' ']).trim_start().to_owned();
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+        return "download".to_owned();
+    }
+
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_folders_and_bad_characters() {
+        assert_eq!(sanitize_file_name("movie.mkv"), "movie.mkv");
+        assert_eq!(sanitize_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_file_name("C:\\Users\\x\\secret.txt"), "secret.txt");
+        assert_eq!(sanitize_file_name("a<b>c:d|e?.txt"), "a_b_c_d_e_.txt");
+        assert_eq!(
+            sanitize_file_name("tricky\u{0007}name.txt"),
+            "tricky_name.txt"
+        );
+        assert_eq!(sanitize_file_name("trailing. . "), "trailing");
+    }
+
+    #[test]
+    fn sanitize_handles_reserved_and_empty_names() {
+        assert_eq!(sanitize_file_name("CON"), "_CON");
+        assert_eq!(sanitize_file_name("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_file_name("COM1.log"), "_COM1.log");
+        assert_eq!(sanitize_file_name("COM0.log"), "COM0.log");
+        assert_eq!(sanitize_file_name(""), "download");
+        assert_eq!(sanitize_file_name(".."), "download");
+        assert_eq!(sanitize_file_name("///"), "download");
+    }
+
+    #[test]
+    fn sanitize_limits_length() {
+        let long = "a".repeat(500);
+        assert_eq!(sanitize_file_name(&long).chars().count(), MAX_NAME_LEN);
+
+        let long = "\u{1f600}".repeat(150);
+        assert!(sanitize_file_name(&long).encode_utf16().count() <= MAX_NAME_LEN);
+    }
+
+    #[test]
+    fn sizes_are_human_readable() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1536), "1.5 KiB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    #[test]
+    fn ticket_round_trips_and_rejects_garbage() {
+        let from = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+        let ticket = OfferTicket {
+            from,
+            offer: Offer {
+                id: [9u8; 16],
+                hash: Hash::new(b"hello"),
+                size: 5,
+                name: "hello.txt".to_owned(),
+            },
+        };
+        let decoded = OfferTicket::decode(&ticket.encode()).unwrap();
+        assert_eq!(decoded.from, from);
+        assert_eq!(decoded.offer.id, [9u8; 16]);
+        assert_eq!(decoded.offer.hash, Hash::new(b"hello"));
+        assert_eq!(decoded.offer.size, 5);
+        assert_eq!(decoded.offer.name, "hello.txt");
+
+        assert!(OfferTicket::decode("nonsense").is_err());
+        assert!(OfferTicket::decode("offer1zz").is_err());
+        assert!(OfferTicket::decode("offer1abcd").is_err());
+        assert!(OfferTicket::decode(&"x".repeat(MAX_TICKET_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn destinations_never_depend_on_the_current_folder() {
+        let downloads = std::env::temp_dir().join("pal2pal-test-downloads-does-not-exist");
+
+        // No destination: the download folder.
+        let path = resolve_destination(None, "movie.mkv", &downloads).unwrap();
+        assert_eq!(path, downloads.join("movie.mkv"));
+
+        // A relative folder or file name is relative to the download folder.
+        let path =
+            resolve_destination(Some(Path::new("videos/")), "movie.mkv", &downloads).unwrap();
+        assert_eq!(path, downloads.join("videos/").join("movie.mkv"));
+        let path =
+            resolve_destination(Some(Path::new("copy.mkv")), "movie.mkv", &downloads).unwrap();
+        assert_eq!(path, downloads.join("copy.mkv"));
+
+        // An absolute path is used as it is.
+        let absolute = std::env::temp_dir().join("pal2pal-test-absolute.bin");
+        let path = resolve_destination(Some(&absolute), "movie.mkv", &downloads).unwrap();
+        assert_eq!(path, absolute);
+    }
+
+    #[test]
+    fn the_default_download_folder_is_the_downloads_folder() {
+        let app_dir = Path::new("app-folder");
+        let expected = configured_directory(DOWNLOAD_DIR_ENV)
+            .unwrap()
+            .unwrap_or_else(|| {
+                dirs::download_dir()
+                    .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+                    .unwrap_or_else(|| app_dir.join("downloads"))
+            });
+        assert_eq!(default_download_dir(app_dir).unwrap(), expected);
+    }
+
+    #[test]
+    fn configured_relative_directories_are_resolved_from_home() {
+        let home = std::env::temp_dir().join("pal2pal-test-home");
+        let configured = resolve_configured_directory(
+            PathBuf::from("downloads"),
+            DOWNLOAD_DIR_ENV,
+            Some(home.clone()),
+        )
+        .unwrap();
+        assert_eq!(configured, home.join("downloads"));
+    }
+
+    #[test]
+    fn refusal_reasons_are_clipped_and_names_shortened() {
+        let reason = relay_limit_reason(&"x".repeat(500), 50 * 1024 * 1024);
+        assert!(reason.len() < MAX_REASON_LEN + 100);
+        assert!(reason.contains("50.0 MiB"));
+        assert!(reason.contains("20.0 MiB"));
+        assert_eq!(clip_name(&"y".repeat(100)).chars().count(), 40);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn partial_store_falls_back_next_to_destination_when_volume_is_unknown_or_different() {
+        let hash = Hash::new(b"partial-store-location");
+        #[cfg(windows)]
+        let (partial_root, dest) = (
+            Path::new(r"C:\Users\user\AppData\Local\Pal2pal\partial"),
+            Path::new(r"D:\downloads\file.bin"),
+        );
+        #[cfg(unix)]
+        let (partial_root, dest) = (
+            Path::new("/missing-app-folder/partial"),
+            Path::new("/missing-destination-folder/file.bin"),
+        );
+
+        assert_eq!(
+            partial_dir_for(partial_root, dest, &hash),
+            dest.parent()
+                .unwrap()
+                .join(format!(".pal2pal-{}", hex::encode(&hash.as_bytes()[..6])))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partial_store_uses_app_folder_when_drive_letters_match() {
+        let hash = Hash::new(b"partial-store-location");
+        let partial_root = Path::new(r"C:\Users\user\AppData\Local\Pal2pal\partial");
+        let dest = Path::new(r"C:\downloads\file.bin");
+
+        assert_eq!(
+            partial_dir_for(partial_root, dest, &hash),
+            partial_root.join(hex::encode(&hash.as_bytes()[..6]))
+        );
+    }
+}

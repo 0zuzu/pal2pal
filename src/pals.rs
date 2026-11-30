@@ -35,7 +35,7 @@ impl PalProfile {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Pal {
-    // No need to store relay addressess since they are discovered via DHT.
+    // Relay addresses are discovered via DNS/PKARR address lookup.
     pub endpoint_id: EndpointId,
     #[serde(flatten)]
     pub profile: PalProfile,

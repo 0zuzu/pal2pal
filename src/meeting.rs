@@ -259,7 +259,8 @@ async fn join_inner(
             &remote_endpoint_id,
             &remote_endpoint_addr,
             now,
-        )?;
+        );
+        address_cache.read().await.persist().await?;
     }
 
     send_message(&mut send, &MeetingMessage::Commit).await?;
@@ -423,15 +424,15 @@ impl MeetingProtocol {
         if runtime.expires_at <= unix_now()? {
             bail!("meeting ticket expired before confirmation");
         }
-        let mut pals = self.pals.write().await;
-        pals.upsert(Pal {
+        self.pals.write().await.upsert(Pal {
             endpoint_id: remote_id,
             profile,
         })?;
         self.address_cache
             .write()
             .await
-            .merge_from_addr(&remote_id, &remote_addr, unix_now()?)?;
+            .merge_from_addr(&remote_id, &remote_addr, unix_now()?);
+        self.address_cache.read().await.persist().await?;
 
         runtime.remaining_uses -= 1;
         runtime.active_sessions = runtime.active_sessions.saturating_sub(1);

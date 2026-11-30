@@ -62,8 +62,52 @@ impl AuthorizationHook {
         None
     }
 
-    fn watch_paths(connection: &Connection, monitor: Monitor) {
+    async fn cache_selected_direct_path(
+        connection: &Connection,
+        remote_id: EndpointId,
+        address_cache: &Arc<RwLock<PeerAddressCache>>,
+        monitor: &Monitor,
+    ) {
+        let addrs: Vec<_> = connection
+            .paths()
+            .iter()
+            .filter(|path| path.is_selected() && !path.is_relay())
+            .filter_map(|path| match path.remote_addr() {
+                TransportAddr::Ip(addr) => Some(*addr),
+                _ => None,
+            })
+            .collect();
+        if addrs.is_empty() {
+            return;
+        }
+
+        let now = match unix_now() {
+            Ok(now) => now,
+            Err(error) => {
+                monitor.log(format!(
+                    "address cache clock error remote={remote_id} error={error:#}"
+                ));
+                return;
+            }
+        };
+        address_cache
+            .write()
+            .await
+            .merge_from_paths(&remote_id, &addrs, now);
+        if let Err(error) = address_cache.read().await.persist().await {
+            monitor.log(format!(
+                "failed to update address cache remote={remote_id} error={error:#}"
+            ));
+        }
+    }
+
+    fn watch_paths(
+        connection: &Connection,
+        address_cache: Arc<RwLock<PeerAddressCache>>,
+        monitor: Monitor,
+    ) {
         let remote = connection.remote_id().fmt_short();
+        let remote_id = connection.remote_id();
         let mut path_events = connection.path_events();
         let handle = connection.weak_handle();
 
@@ -73,6 +117,13 @@ impl AuthorizationHook {
                     "connection path event remote={remote} event={event:?}"
                 ));
                 if let Some(connection) = handle.upgrade() {
+                    Self::cache_selected_direct_path(
+                        &connection,
+                        remote_id,
+                        &address_cache,
+                        &monitor,
+                    )
+                    .await;
                     for path in connection.paths().iter() {
                         monitor.log(format!(
                             "connection path state remote={remote} destination={:?} received_bytes={}",
@@ -145,28 +196,14 @@ impl EndpointHooks for AuthorizationHook {
         }
 
         if alpn != crate::meeting::ALPN && self.pals.read().await.contains(&remote_id) {
-            let mut addrs = Vec::new();
-            for path in connection.paths().iter() {
-                if let TransportAddr::Ip(addr) = path.remote_addr() {
-                    addrs.push(*addr);
-                }
-            }
-            if let Ok(now) = unix_now() {
-                if let Err(error) = self
-                    .address_cache
-                    .write()
-                    .await
-                    .merge_from_paths(&remote_id, &addrs, now)
-                {
-                    self.monitor.log(format!(
-                        "failed to update address cache remote={remote_id} error={error:#}"
-                    ));
-                }
-            }
-        }
-
-        if self.monitor.is_active() {
-            Self::watch_paths(connection, self.monitor.clone());
+            Self::watch_paths(connection, self.address_cache.clone(), self.monitor.clone());
+            Self::cache_selected_direct_path(
+                connection,
+                remote_id,
+                &self.address_cache,
+                &self.monitor,
+            )
+            .await;
         }
         AfterHandshakeOutcome::Accept
     }
