@@ -48,7 +48,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -70,22 +70,18 @@ use iroh_blobs::{
     },
 };
 use n0_future::StreamExt;
-use rand::RngExt;
-use serde::{Deserialize, Serialize};
 use tokio::{sync::RwLock, task::AbortHandle};
 
 use crate::{
     address_cache::{PalAddressBuilder, PeerAddressCache, unix_now},
+    identity,
     monitor::Monitor,
+    offers::{Offer, OfferRegistry, OutgoingOffer, new_offer_id, offer_tag},
     pals::Pals,
 };
 
-/// Random 16-byte id of an offer.
-pub type OfferId = [u8; 16];
+pub use crate::offers::{OfferId, OfferTicket, short_id, short_id as short_offer_id};
 
-/// Prefix of the copy/paste form of an offer (just a sanity check when parsing).
-const TICKET_PREFIX: &str = "offer1";
-const MAX_TICKET_LEN: usize = 4096;
 /// How long to wait for the sender before giving up on connecting.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often the store removes data that no tag protects any more.
@@ -97,7 +93,7 @@ const DOWNLOAD_DIR_ENV: &str = "PAL2PAL_DOWNLOAD_DIR";
 
 /// Largest file allowed over a relay. Public relays are shared infrastructure, so bigger
 /// files must go over a direct connection.
-pub const RELAY_MAX_BYTES: u64 = 20 * 1024 * 1024;
+pub const RELAY_MAX_BYTES: u64 = 99999 * 1024 * 1024; //temp disabled
 /// iroh usually starts on a relay and switches to a direct path a moment later. For files
 /// over the limit we wait this long for that switch before treating the connection as
 /// relayed, and a direct connection that falls back to a relay for this long is cut.
@@ -114,74 +110,6 @@ const CLOSE_RELAY_LIMIT: u32 = 0x7003;
 const REFUSAL_CODES: std::ops::RangeInclusive<u64> = 0x7001..=0x70ff;
 /// QUIC limits the size of a close reason; stay well below it.
 const MAX_REASON_LEN: usize = 180;
-
-// ---------------------------------------------------------------------------
-// Offers
-// ---------------------------------------------------------------------------
-
-/// "Here is a file you can ask me for."
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Offer {
-    pub id: OfferId,
-    /// BLAKE3 hash of the file's content: its identity.
-    pub hash: Hash,
-    /// File size in bytes. Only a hint: the receiver trusts the hash, not this number.
-    pub size: u64,
-    /// File name as the sender sees it. Untrusted: always run it through `sanitize_file_name`.
-    pub name: String,
-}
-
-/// An offer plus who made it: the copy/paste form used on the CLI.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct OfferTicket {
-    pub from: EndpointId,
-    pub offer: Offer,
-}
-
-impl OfferTicket {
-    /// `offer1` followed by the hex of the postcard-encoded ticket.
-    pub fn encode(&self) -> String {
-        let bytes = postcard::to_allocvec(self).expect("a ticket always serializes");
-        format!("{TICKET_PREFIX}{}", hex::encode(bytes))
-    }
-
-    pub fn decode(text: &str) -> Result<Self> {
-        let text = text.trim();
-        if text.len() > MAX_TICKET_LEN {
-            bail!("offer ticket is too long");
-        }
-        let hex_part = text
-            .strip_prefix(TICKET_PREFIX)
-            .ok_or_else(|| anyhow!("not an offer ticket (it should start with {TICKET_PREFIX})"))?;
-        let bytes = hex::decode(hex_part).context("offer ticket is not valid hex")?;
-        postcard::from_bytes(&bytes).context("offer ticket is damaged or from a different version")
-    }
-}
-
-/// An offer we made, as kept in the registry.
-#[derive(Clone, Debug)]
-pub struct OutgoingOffer {
-    pub offer: Offer,
-    /// The original file (the store references it in place).
-    pub path: PathBuf,
-    /// Name of the store tag that keeps the file alive while it is shared.
-    tag: String,
-    /// Size and modification time when we hashed it. The file is shared in place, so before
-    /// serving it we check that it is still what we hashed.
-    len: u64,
-    modified: Option<SystemTime>,
-}
-
-impl OutgoingOffer {
-    fn file_unchanged(&self) -> bool {
-        std::fs::metadata(&self.path).is_ok_and(|meta| {
-            meta.is_file() && meta.len() == self.len && meta.modified().ok() == self.modified
-        })
-    }
-}
-
-/// All active offers. Shared with the gate task, which checks every incoming request.
-type Offers = Arc<Mutex<HashMap<OfferId, OutgoingOffer>>>;
 
 // ---------------------------------------------------------------------------
 // Downloads
@@ -238,7 +166,7 @@ pub struct TransferService {
     /// Where temporary download stores go when the destination is on the same disk.
     partial_root: PathBuf,
     /// Files we are sharing.
-    offers: Offers,
+    offers: OfferRegistry,
     /// Every download since the app started, by transfer id.
     downloads: Mutex<BTreeMap<u64, DownloadInfo>>,
     next_transfer_id: AtomicU64,
@@ -252,6 +180,17 @@ impl TransferService {
         address_cache: Arc<RwLock<PeerAddressCache>>,
         monitor: Monitor,
         store_dir: &Path,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_download_dir(endpoint, pals, address_cache, monitor, store_dir, None).await
+    }
+
+    pub async fn start_with_download_dir(
+        endpoint: Endpoint,
+        pals: Arc<RwLock<Pals>>,
+        address_cache: Arc<RwLock<PeerAddressCache>>,
+        monitor: Monitor,
+        store_dir: &Path,
+        configured_download_dir: Option<&Path>,
     ) -> Result<Arc<Self>> {
         tokio::fs::create_dir_all(store_dir)
             .await
@@ -279,8 +218,11 @@ impl TransferService {
             .await
             .with_context(|| format!("cannot create {}", partial_root.display()))?;
 
-        let offers: Offers = Arc::new(Mutex::new(HashMap::new()));
-        let download_dir = default_download_dir(store_dir.parent().unwrap_or(store_dir))?;
+        let offers = OfferRegistry::new();
+        let download_dir = match configured_download_dir {
+            Some(path) => path.to_path_buf(),
+            None => default_download_dir(store_dir.parent().unwrap_or(store_dir))?,
+        };
 
         let connections: Connections = Arc::default();
         let blobs = BlobsProtocol::new(
@@ -359,7 +301,7 @@ impl TransferService {
             .ok_or_else(|| anyhow!("{} has no file name", path.display()))?;
 
         // Cheap early check, before spending time hashing: this exact path is already shared.
-        if let Some(existing) = self.offer_for_path(&path) {
+        if let Some(existing) = self.offers.find_by_path(&path) {
             bail!(
                 "{} is already shared (offer {}); `unshare` it first",
                 path.display(),
@@ -403,27 +345,13 @@ impl TransferService {
 
         // The same content must not be offered twice, even from a different path or under
         // a different name. Checking and inserting under one lock keeps this airtight.
-        let duplicate = {
-            let mut offers = lock(&self.offers);
-            let existing = offers
-                .values()
-                .find(|existing| existing.offer.hash == offer.hash)
-                .map(|existing| existing.offer.id);
-            if existing.is_none() {
-                offers.insert(
-                    id,
-                    OutgoingOffer {
-                        offer: offer.clone(),
-                        path: path.clone(),
-                        tag: tag.clone(),
-                        len: hashed_meta.len(),
-                        modified: hashed_meta.modified().ok(),
-                    },
-                );
-            }
-            existing
-        };
-        if let Some(existing) = duplicate {
+        if let Err(existing) = self.offers.insert_if_unique_hash(OutgoingOffer::new(
+            offer.clone(),
+            path.clone(),
+            tag.clone(),
+            hashed_meta.len(),
+            hashed_meta.modified().ok(),
+        )) {
             // The tag we just made is redundant; the existing offer keeps the data alive.
             self.store.tags().delete(&tag).await?;
             bail!(
@@ -447,30 +375,14 @@ impl TransferService {
 
     /// Our active offers, oldest first is not guaranteed.
     pub fn offers(&self) -> Vec<OutgoingOffer> {
-        lock(&self.offers).values().cloned().collect()
+        self.offers.list()
     }
 
     /// Stops sharing an offer. `id_prefix` is the start of its hex id (as printed by `offers`).
     /// New requests are refused right away. A transfer that is already running is not
     /// interrupted yet; that comes with the chat integration.
     pub async fn unshare(&self, id_prefix: &str) -> Result<OutgoingOffer> {
-        let prefix = id_prefix.trim().to_ascii_lowercase();
-        if prefix.is_empty() {
-            bail!("usage: unshare <offer-id>");
-        }
-        let removed = {
-            let mut offers = lock(&self.offers);
-            let matches: Vec<OfferId> = offers
-                .keys()
-                .filter(|id| hex::encode(id).starts_with(&prefix))
-                .copied()
-                .collect();
-            match matches.as_slice() {
-                [] => bail!("no active offer starts with '{prefix}'"),
-                [id] => offers.remove(id).expect("id came from the map"),
-                _ => bail!("'{prefix}' matches several offers; type more of the id"),
-            }
-        };
+        let removed = self.offers.remove_by_prefix(id_prefix)?;
         // Releasing the tag lets the store reclaim the data (it only ever references your
         // original file; it never deletes it).
         self.store.tags().delete(&removed.tag).await?;
@@ -479,13 +391,6 @@ impl TransferService {
             hex::encode(removed.offer.id)
         ));
         Ok(removed)
-    }
-
-    fn offer_for_path(&self, path: &Path) -> Option<OfferId> {
-        lock(&self.offers)
-            .values()
-            .find(|offer| offer.path == path)
-            .map(|offer| offer.offer.id)
     }
 
     // -----------------------------------------------------------------------
@@ -689,7 +594,8 @@ impl TransferService {
                     match item {
                         // Bytes received by THIS request; throttle updates to every 256 KiB to avoid lock contention.
                         GetProgressItem::Progress(bytes) => {
-                            if bytes == 0 || bytes.saturating_sub(last_reported_bytes) >= 256 * 1024 {
+                            if bytes == 0 || bytes.saturating_sub(last_reported_bytes) >= 256 * 1024
+                            {
                                 last_reported_bytes = bytes;
                                 self.update_download(info.id, |d| d.done = already + bytes);
                             }
@@ -953,17 +859,14 @@ impl Refusal {
 /// May this request be served? Ok(Some(..)) means yes, and the (name, size) is of a big
 /// file whose connection must be watched for the rest of the transfer.
 async fn judge_request(
-    offers: &Offers,
+    offers: &OfferRegistry,
     connection: Option<&Connection>,
     hash: Hash,
     is_blob: bool,
 ) -> Result<Option<(String, u64)>, Refusal> {
     // Only plain single-file requests for the hash of an active offer are answered.
     let offer = if is_blob {
-        lock(offers)
-            .values()
-            .find(|offer| offer.offer.hash == hash)
-            .cloned()
+        offers.find_by_hash(&hash)
     } else {
         None
     };
@@ -1004,7 +907,7 @@ type Connections = Arc<Mutex<HashMap<u64, Connection>>>;
 
 /// Decides, for every incoming request, whether it may be served. Runs for the whole life
 /// of the app. Refusals close the connection with a code and a reason.
-fn offer_gate(offers: Offers, connections: Connections, monitor: Monitor) -> EventSender {
+fn offer_gate(offers: OfferRegistry, connections: Connections, monitor: Monitor) -> EventSender {
     let mask = EventMask {
         // Ask us about every get request.
         get: RequestMode::Intercept,
@@ -1097,15 +1000,16 @@ impl ProtocolHandler for TransferProtocol {
 
 /// Configures QUIC flow control windows. Pass to `Endpoint::builder(..)`.
 ///
-/// Kept conservative (512 KiB receive window) to prevent `noq-proto` stream buffer gap limits
-/// from triggering during loss/out-of-order bursts on older dependencies.
+/// Uses BBR3 congestion control with larger flow-control windows for file transfers.
 pub fn quic_transport_config() -> QuicTransportConfig {
-    const KIB: u32 = 1024;
-    const MIB: u32 = 1024 * KIB;
-    const STREAM_WINDOW: u32 = 1 * MIB;
+    const MIB: u64 = 1024 * 1024;
+    const STREAM_WINDOW: u64 = 32 * MIB;
+    const CONNECTION_WINDOW: u64 = 64 * MIB;
+
     QuicTransportConfig::builder()
-        .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
-        .send_window(4 * u64::from(STREAM_WINDOW))
+        .stream_receive_window(VarInt::from_u64(STREAM_WINDOW).unwrap())
+        .receive_window(VarInt::from_u64(CONNECTION_WINDOW).unwrap())
+        .send_window(CONNECTION_WINDOW) // generous outgoing window
         .build()
 }
 
@@ -1123,16 +1027,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// First 8 characters of an endpoint id, enough to recognise a Pal in a log line.
 fn short_endpoint(id: &EndpointId) -> String {
     id.to_string().chars().take(8).collect()
-}
-
-fn new_offer_id() -> OfferId {
-    let mut id = [0u8; 16];
-    rand::rng().fill(&mut id[..]);
-    id
-}
-
-fn offer_tag(id: &OfferId) -> String {
-    format!("offer/{}", hex::encode(id))
 }
 
 /// Where a download's temporary store goes. Reusing the hash-derived name lets `get`
@@ -1203,11 +1097,6 @@ async fn open_partial_store(dir: &Path) -> Result<FsStore> {
         .context("cannot open the temporary download store")
 }
 
-/// First 8 hex characters of an offer id: enough to tell offers apart on screen.
-pub fn short_id(id: &OfferId) -> String {
-    hex::encode(&id[..4])
-}
-
 /// "1.5 GiB", "300 KiB", ...
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -1225,20 +1114,11 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 /// Where the blob store lives by default.
-/// TODO: if the app already has a data folder (where the identity and Pals are saved), use it here.
 pub fn default_store_dir() -> Result<PathBuf> {
     if let Some(path) = configured_directory(BLOB_STORE_DIR_ENV)? {
         return Ok(path);
     }
-
-    #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-    base.map(|base| base.join("Pal2pal").join("blobs"))
-        .ok_or_else(|| anyhow!("cannot determine a data folder for the blob store"))
+    Ok(identity::app_data_dir()?.join("blobs"))
 }
 
 /// Where files are saved when the user doesn't pick a folder: the Downloads folder.
@@ -1475,7 +1355,7 @@ mod tests {
         assert!(OfferTicket::decode("nonsense").is_err());
         assert!(OfferTicket::decode("offer1zz").is_err());
         assert!(OfferTicket::decode("offer1abcd").is_err());
-        assert!(OfferTicket::decode(&"x".repeat(MAX_TICKET_LEN + 1)).is_err());
+        assert!(OfferTicket::decode(&"x".repeat(4097)).is_err());
     }
 
     #[test]

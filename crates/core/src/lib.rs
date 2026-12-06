@@ -1,10 +1,14 @@
 pub mod address_cache;
+pub mod app;
 pub mod authorization;
 pub mod bench;
 pub mod chat;
-pub mod cli;
+pub mod config;
 pub mod identity;
 pub mod meeting;
 pub mod monitor;
+pub mod offers;
 pub mod pals;
 pub mod transfer;
+
+pub use app::Core;

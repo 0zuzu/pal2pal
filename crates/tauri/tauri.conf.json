@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Pal2Pal",
+  "version": "0.1.0",
+  "identifier": "com.pal2pal.desktop",
+  "build": {
+    "frontendDist": "web"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Pal2Pal",
+        "width": 900,
+        "height": 650
+      }
+    ]
+  },
+  "bundle": {
+    "active": false
+  }
+}

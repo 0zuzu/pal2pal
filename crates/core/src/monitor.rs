@@ -1,7 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
-use tokio::sync::mpsc::{Sender, error::TrySendError};
+use tokio::sync::{
+    broadcast,
+    mpsc::{Sender, error::TrySendError},
+};
 
 #[cfg(windows)]
 use anyhow::Context;
@@ -24,12 +27,27 @@ struct MonitorSession {
     sender: Sender<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Monitor {
     sender: Arc<Mutex<Option<MonitorSession>>>,
+    events: broadcast::Sender<String>,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        let (events, _) = broadcast::channel(256);
+        Self {
+            sender: Arc::default(),
+            events,
+        }
+    }
 }
 
 impl Monitor {
+    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.events.subscribe()
+    }
+
     pub fn is_active(&self) -> bool {
         self.sender
             .lock()
@@ -38,6 +56,8 @@ impl Monitor {
     }
 
     pub fn log(&self, message: impl Into<String>) {
+        let message = message.into();
+        let _ = self.events.send(message.clone());
         let sender = match self.sender.lock() {
             Ok(sender) => sender.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -47,7 +67,7 @@ impl Monitor {
         };
 
         if matches!(
-            session.sender.try_send(message.into()),
+            session.sender.try_send(message),
             Err(TrySendError::Closed(_))
         ) {
             clear_session(&self.sender, session.id);
@@ -156,4 +176,19 @@ pub async fn run_monitor() -> Result<()> {
         println!("{line}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_messages_are_available_to_event_subscribers() {
+        let monitor = Monitor::default();
+        let mut events = monitor.subscribe();
+
+        monitor.log("connected");
+
+        assert_eq!(events.try_recv().unwrap(), "connected");
+    }
 }

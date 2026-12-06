@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pal2Pal</title>
+    <style>
+      body { font: 16px system-ui, sans-serif; margin: 3rem auto; max-width: 48rem; padding: 0 1rem; }
+      input, button { font: inherit; padding: 0.5rem; }
+      #events { border: 1px solid #ccc; height: 14rem; overflow: auto; padding: 0.75rem; white-space: pre-wrap; }
+      #status { margin: 1rem 0; }
+    </style>
+  </head>
+  <body>
+    <h1>Pal2Pal</h1>
+    <p id="status">Checking for your identity...</p>
+    <section id="onboarding" hidden>
+      <h2>Welcome to Pal2Pal!</h2>
+      <label for="display-name">What is your name?</label>
+      <input id="display-name" maxlength="32" />
+      <button id="create-identity">Create identity</button>
+    </section>
+    <h2>Backend events</h2>
+    <pre id="events"></pre>
+    <script>
+      const { invoke } = window.__TAURI__.core;
+      const { listen } = window.__TAURI__.event;
+      const status = document.querySelector("#status");
+      const events = document.querySelector("#events");
+
+      listen("core-event", ({ payload }) => {
+        events.textContent += `${payload}\n`;
+        events.scrollTop = events.scrollHeight;
+      });
+
+      async function startCore(displayName) {
+        status.textContent = "Starting endpoint and services...";
+        try {
+          const endpointId = await invoke("start_core", {
+            displayName
+          });
+          status.textContent = `Core running as ${endpointId}`;
+        } catch (error) {
+          status.textContent = `Could not start core: ${error}`;
+        }
+      }
+
+      document.querySelector("#create-identity").addEventListener("click", () => {
+        startCore(document.querySelector("#display-name").value);
+      });
+
+      async function initialize() {
+        try {
+          if (await invoke("identity_exists")) {
+            await startCore(null);
+          } else {
+            document.querySelector("#onboarding").hidden = false;
+            status.textContent = "Welcome to Pal2Pal!";
+          }
+        } catch (error) {
+          status.textContent = `Could not load identity: ${error}`;
+        }
+      }
+
+      initialize();
+    </script>
+  </body>
+</html>

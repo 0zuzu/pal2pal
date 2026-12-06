@@ -1,0 +1,13 @@
+[package]
+name = "pal2pal-tauri"
+version.workspace = true
+edition.workspace = true
+
+[build-dependencies]
+tauri-build = "2.5.3"
+
+[dependencies]
+pal2pal-core = { path = "../core" }
+serde = { version = "1.0.229", features = ["derive"] }
+tauri = "2.9.5"
+tokio = { version = "1.54.1", features = ["sync"] }
