@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use iroh::{Endpoint, EndpointId};
 use pal2pal_core::{
     address_cache::{PalAddressBuilder, PeerAddressCache, unix_now},
-    bench, chat, identity,
+    bench, identity,
     meeting::{self, MeetingService},
     monitor::Monitor,
     pals::{PalProfile, Pals},
@@ -24,7 +24,9 @@ fn print_help() {
     println!("  ping <endpoint-id>  Ping another endpoint using its endpoint ID");
     println!("  ticket [uses]  Print a meeting ticket; optionally set its use count");
     println!("  meet <ticket>   Join a meeting and add the other endpoint as a Pal");
-    println!("  message <endpoint-id>  Open a direct message with a trusted Pal");
+    println!("  message <endpoint-id>  Start or reconnect a conversation");
+    println!("  send <endpoint-id> <message>  Queue a direct message");
+    println!("  history <endpoint-id> [count]  Show recent messages (default: 50)");
     println!("  share <path>    Offer a file to your Pals (prints a ticket)");
     println!("  offers          List the files you are sharing");
     println!("  unshare <offer-id>  Stop sharing a file");
@@ -270,11 +272,78 @@ pub async fn run() -> Result<()> {
                     continue;
                 };
                 match endpoint_id.parse::<EndpointId>() {
-                    Ok(endpoint_id) => match chat.open_chat(endpoint_id).await {
-                        Ok(()) => println!("Chat window opened."),
-                        Err(error) => println!("Failed to open chat: {error:#}"),
+                    Ok(endpoint_id) => match chat.start_conversation(endpoint_id).await {
+                        Ok(()) => println!("Conversation connection started."),
+                        Err(error) => println!("Could not start conversation: {error:#}"),
                     },
                     Err(error) => println!("Invalid endpoint ID: {error}"),
+                }
+            }
+            "send" => {
+                let Some((endpoint_id, body)) = rest.split_once(char::is_whitespace) else {
+                    println!("usage: send <endpoint-id> <message>");
+                    println!();
+                    continue;
+                };
+                let remote = match endpoint_id.parse::<EndpointId>() {
+                    Ok(remote) => remote,
+                    Err(error) => {
+                        println!("Invalid endpoint ID: {error}");
+                        println!();
+                        continue;
+                    }
+                };
+                match chat.send_message(remote, body.trim().to_owned()).await {
+                    Ok(message) => println!("Queued message {}.", message.id),
+                    Err(error) => println!("Could not queue message: {error:#}"),
+                }
+            }
+            "history" => {
+                let Some(endpoint_id) = parts.next() else {
+                    println!("usage: history <endpoint-id> [count]");
+                    println!();
+                    continue;
+                };
+                let limit = match parts.next() {
+                    Some(value) => match value.parse::<usize>() {
+                        Ok(limit) => limit,
+                        Err(_) => {
+                            println!("usage: history <endpoint-id> [count]");
+                            println!();
+                            continue;
+                        }
+                    },
+                    None => 50,
+                };
+                let remote = match endpoint_id.parse::<EndpointId>() {
+                    Ok(remote) => remote,
+                    Err(error) => {
+                        println!("Invalid endpoint ID: {error}");
+                        println!();
+                        continue;
+                    }
+                };
+                match chat.history(remote, limit).await {
+                    Ok(messages) if messages.is_empty() => {
+                        println!("No messages in this conversation.")
+                    }
+                    Ok(messages) => {
+                        for message in messages {
+                            let direction = match message.direction {
+                                pal2pal_core::storage::MessageDirection::Incoming => "received",
+                                pal2pal_core::storage::MessageDirection::Outgoing => "sent",
+                            };
+                            let status = match message.status {
+                                pal2pal_core::storage::MessageStatus::Pending => "pending",
+                                pal2pal_core::storage::MessageStatus::Delivered => "delivered",
+                            };
+                            println!(
+                                "{} [{direction}, {status}] {}",
+                                message.created_at, message.body
+                            );
+                        }
+                    }
+                    Err(error) => println!("Could not load history: {error:#}"),
                 }
             }
             "share" => {
@@ -425,8 +494,4 @@ pub async fn run() -> Result<()> {
 
 pub async fn run_monitor() -> Result<()> {
     pal2pal_core::monitor::run_monitor().await
-}
-
-pub async fn run_chat_console(endpoint_id: &str) -> Result<()> {
-    chat::run_chat_console(endpoint_id).await
 }

@@ -21,9 +21,11 @@ use crate::{
     bench,
     chat::{self, ChatService},
     config::{ConfigStore, LoadStatus},
+    crypto,
     identity::{self, Identity},
     monitor::Monitor,
     pals::{PalProfile, Pals},
+    storage::{MessageStore, default_storage_dir},
     transfer::{self, TransferService},
 };
 
@@ -93,8 +95,15 @@ impl Core {
             }
         };
 
-        let (config, config_status) =
-            ConfigStore::load(identity::app_data_dir()?.join(CONFIG_FILE_NAME));
+        let app_data_dir = identity::app_data_dir()?;
+        let local_endpoint_id = identity.secret_key.public();
+        let message_store = MessageStore::open(
+            default_storage_dir(&app_data_dir, local_endpoint_id),
+            crypto::derive_storage_key(&identity.secret_key)?,
+        )
+        .await?;
+        let pending_chat_peers = message_store.pending_peers().await?;
+        let (config, config_status) = ConfigStore::load(app_data_dir.join(CONFIG_FILE_NAME));
         let config = Arc::new(config);
         match config_status {
             LoadStatus::Loaded => {}
@@ -107,10 +116,9 @@ impl Core {
         let settings = config.get();
         let store_dir = transfer::default_store_dir()?;
 
-        let local_endpoint_id = identity.secret_key.public();
         let local_profile = PalProfile {
             display_name: identity.display_name.clone(),
-            about_me: String::new(),
+            about_me: identity.about_me.clone(),
             created_at: identity.created_at,
         };
         local_profile.validate()?;
@@ -246,6 +254,7 @@ impl Core {
             endpoint.clone(),
             pals.clone(),
             address_cache.clone(),
+            message_store,
             monitor.clone(),
         ));
         let transfers = match TransferService::start_with_download_dir(
@@ -255,6 +264,7 @@ impl Core {
             monitor.clone(),
             &store_dir,
             settings.files.download_dir.as_deref(),
+            settings.files.auto_reinstate_offers,
         )
         .await
         {
@@ -278,6 +288,7 @@ impl Core {
             .accept(iroh_blobs::ALPN, transfers.protocol())
             .accept(bench::ALPN, bench::BenchProtocol)
             .spawn();
+        chat.resume_pending(pending_chat_peers).await;
 
         Ok(Self {
             identity,

@@ -1,0 +1,30 @@
+# Pal2Pal
+
+Pal2Pal is a desktop app for peer-to-peer file transfer and messaging between trusted friends.
+
+## Add a Pal
+
+Open **Invite**, create a ticket, and share it with your Pal. They paste it into **Join using a ticket** and select **Join invite**. Once connected, you can chat and share files.
+
+## Development
+
+Install the [Rust toolchain](https://www.rust-lang.org/tools/install), the platform prerequisites for [Tauri 2](https://v2.tauri.app/start/prerequisites/), and the Tauri CLI:
+
+```sh
+cargo install tauri-cli --version "^2.0" --locked
+```
+
+Run the desktop app in development mode:
+
+```sh
+cd crates/tauri
+cargo tauri dev
+```
+
+Build a release desktop app from the same directory:
+
+```sh
+cargo tauri build
+```
+
+To compile all workspace crates without packaging the desktop app, run `cargo build --workspace` from the repository root.

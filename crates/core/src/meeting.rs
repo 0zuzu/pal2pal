@@ -250,23 +250,20 @@ async fn join_inner(
     }
     remote_profile.validate()?;
 
-    pals.write().await.upsert(Pal {
-        endpoint_id: remote_endpoint_id,
-        profile: remote_profile,
-    })?;
-    if let Ok(now) = unix_now() {
-        address_cache.write().await.merge_from_addr(
-            &remote_endpoint_id,
-            &remote_endpoint_addr,
-            now,
-        );
-        address_cache.read().await.persist().await?;
-    }
-
     send_message(&mut send, &MeetingMessage::Commit).await?;
     send.finish()?;
     match receive_message(&mut receive).await? {
         MeetingMessage::Complete => {
+            pals.write().await.upsert(Pal {
+                endpoint_id: remote_endpoint_id,
+                profile: remote_profile,
+            })?;
+            address_cache.write().await.merge_from_addr(
+                &remote_endpoint_id,
+                &remote_endpoint_addr,
+                unix_now()?,
+            );
+            address_cache.read().await.persist().await?;
             monitor.log(format!("meeting completed remote={remote_endpoint_id}"));
             connection.close(0u32.into(), b"meeting complete");
             Ok(())

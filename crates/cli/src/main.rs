@@ -11,7 +11,7 @@ async fn main() -> anyhow::Result<()> {
     let instance = SingleInstance::new("pal2pal").unwrap();
     if !instance.is_single() {
         eprintln!("Another instance of pal2pal is already running.");
-        // Disabled for now cause monitor and chat windows are still instances
+        // Disabled for now because the monitor uses a separate process.
         //std::process::exit(1);
     }
 
@@ -19,12 +19,6 @@ async fn main() -> anyhow::Result<()> {
     match args.next().as_deref() {
         Some(arg) if arg == OsStr::new("--monitor") => {
             return cli::run_monitor().await;
-        }
-        Some(arg) if arg == OsStr::new("--chat") => {
-            let endpoint_id = args
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("chat window is missing its Pal endpoint ID"))?;
-            return cli::run_chat_console(endpoint_id.to_string_lossy().as_ref()).await;
         }
         _ => {}
     }

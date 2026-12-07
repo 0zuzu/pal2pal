@@ -1,6 +1,4 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -9,40 +7,59 @@ use keyring::{Entry, Error as KeyringError};
 use serde::{Deserialize, Serialize};
 
 const APP_DIR_NAME: &str = "Pal2Pal";
-const IDENTITY_FILE_NAME: &str = "identity.json";
 const KEYRING_SERVICE: &str = "com.pal2pal.identity";
 const KEYRING_ACCOUNT: &str = "default";
 const MAX_DISPLAY_NAME_LEN: usize = 32;
+const MAX_ABOUT_ME_LEN: usize = 4096;
+const IDENTITY_SCHEMA_VERSION: u32 = 1;
 
 pub struct Identity {
     /// The display name.
     pub display_name: String,
+    /// A short profile description.
+    pub about_me: String,
     /// Timestamp in UTC seconds when the identity was created.
     pub created_at: u64,
-    /// Kept in memory only; persistent storage uses the OS keyring.
+    /// Persistent storage uses the OS keyring.
     pub secret_key: SecretKey,
 }
 
 #[derive(Serialize, Deserialize)]
-struct IdentityFile {
+struct KeyringIdentity {
+    schema_version: u32,
     display_name: String,
+    #[serde(default)]
+    about_me: String,
     created_at: u64,
+    secret_key_hex: String,
 }
 
-impl IdentityFile {
+impl KeyringIdentity {
     fn from_identity(identity: &Identity) -> Self {
         Self {
+            schema_version: IDENTITY_SCHEMA_VERSION,
             display_name: identity.display_name.clone(),
+            about_me: identity.about_me.clone(),
             created_at: identity.created_at,
+            secret_key_hex: hex::encode(identity.secret_key.to_bytes()),
         }
     }
 
-    fn into_identity(self, secret_key: SecretKey) -> Identity {
-        Identity {
-            display_name: self.display_name,
-            created_at: self.created_at,
-            secret_key,
+    fn into_identity(self) -> Result<Identity> {
+        if self.schema_version != IDENTITY_SCHEMA_VERSION {
+            bail!(
+                "unsupported identity schema version {}",
+                self.schema_version
+            );
         }
+        let identity = Identity {
+            display_name: self.display_name,
+            about_me: self.about_me,
+            created_at: self.created_at,
+            secret_key: decode_secret_key(&self.secret_key_hex)?,
+        };
+        validate_identity(&identity)?;
+        Ok(identity)
     }
 }
 
@@ -52,29 +69,23 @@ pub fn app_data_dir() -> Result<PathBuf> {
     Ok(local_dir.join(APP_DIR_NAME))
 }
 
-fn identity_path() -> Result<PathBuf> {
-    Ok(app_data_dir()?.join(IDENTITY_FILE_NAME))
-}
-
 pub fn load_identity() -> Result<Option<Identity>> {
-    let Some(secret_key) = load_secret_key()? else {
+    let Some(encoded) = load_keyring_value()? else {
         return Ok(None);
     };
-    let path = identity_path()?;
-    let contents = fs::read_to_string(&path).with_context(|| {
-        format!(
-            "an iroh key exists in the OS keyring, but identity metadata could not be read from {}",
-            path.display()
-        )
-    })?;
-    let file: IdentityFile = serde_json::from_str(&contents)
-        .with_context(|| format!("identity file {} is corrupt", path.display()))?;
 
-    Ok(Some(file.into_identity(secret_key)))
+    if !encoded.trim_start().starts_with('{') {
+        bail!(
+            "this identity uses an unsupported legacy format; remove the Pal2Pal identity credential from your OS keyring to create a new identity"
+        );
+    }
+    let stored: KeyringIdentity =
+        serde_json::from_str(&encoded).context("identity data in the OS keyring is corrupt")?;
+    stored.into_identity().map(Some)
 }
 
 pub fn has_identity() -> Result<bool> {
-    Ok(load_secret_key()?.is_some())
+    Ok(load_identity()?.is_some())
 }
 
 pub fn create_identity(display_name: &str) -> Result<Identity> {
@@ -88,73 +99,34 @@ pub fn create_identity(display_name: &str) -> Result<Identity> {
     // Once we have a valid name we create the identity.
     let identity = Identity {
         display_name: display_name.to_string(),
+        about_me: String::new(),
         created_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         secret_key: SecretKey::generate(),
     };
-    if load_secret_key()?.is_some() {
-        bail!("an identity key already exists in the OS keyring");
+    validate_identity(&identity)?;
+    if load_keyring_value()?.is_some() {
+        bail!(
+            "an identity credential already exists; remove it from your OS keyring before creating a new identity"
+        );
     }
     let entry = keyring_entry()?;
     entry
-        .set_password(&hex::encode(identity.secret_key.to_bytes()))
-        .context("failed to store the iroh key in the OS keyring")?;
-    if let Err(error) = save_identity(&identity) {
-        if let Err(cleanup_error) = entry.delete_credential() {
-            return Err(error).context(format!(
-                "failed to save identity metadata; also failed to remove the unused keyring entry: {cleanup_error}"
-            ));
-        }
-        return Err(error);
-    }
+        .set_password(&serde_json::to_string(&KeyringIdentity::from_identity(
+            &identity,
+        ))?)
+        .context("failed to store the identity in the OS keyring")?;
     Ok(identity)
-}
-
-fn save_identity(identity: &Identity) -> Result<()> {
-    let path = identity_path()?;
-    // Make sure the app folder exists.
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create folder {}", dir.display()))?;
-    }
-    write_identity_file(&path, &IdentityFile::from_identity(identity))
-}
-
-fn write_identity_file(path: &Path, identity: &IdentityFile) -> Result<()> {
-    let json = serde_json::to_string_pretty(identity)?;
-    let temporary_path = path.with_extension("json.tmp");
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let write_result = (|| {
-        let mut file = options.open(&temporary_path)?;
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary_path, path)?;
-        Ok::<_, anyhow::Error>(())
-    })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(error).with_context(|| format!("failed to update {}", path.display()));
-    }
-
-    Ok(())
 }
 
 fn keyring_entry() -> Result<Entry> {
     Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).context("failed to open the OS keyring entry")
 }
 
-fn load_secret_key() -> Result<Option<SecretKey>> {
+fn load_keyring_value() -> Result<Option<String>> {
     match keyring_entry()?.get_password() {
-        Ok(encoded) => decode_secret_key(&encoded)
-            .context("the iroh key in the OS keyring is invalid")
-            .map(Some),
+        Ok(encoded) => Ok(Some(encoded)),
         Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(error).context("failed to read the iroh key from the OS keyring"),
+        Err(error) => Err(error).context("failed to read the identity from the OS keyring"),
     }
 }
 
@@ -164,31 +136,16 @@ fn decode_secret_key(encoded: &str) -> Result<SecretKey> {
     Ok(SecretKey::from_bytes(&bytes))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identity_metadata_does_not_serialize_the_private_key() {
-        let identity = Identity {
-            display_name: "test".to_owned(),
-            created_at: 1,
-            secret_key: SecretKey::from_bytes(&[7; 32]),
-        };
-
-        let serialized = serde_json::to_string(&IdentityFile::from_identity(&identity)).unwrap();
-
-        assert!(!serialized.contains("secret_key"));
-        assert!(!serialized.contains(&hex::encode(identity.secret_key.to_bytes())));
+fn validate_identity(identity: &Identity) -> Result<()> {
+    let display_name = identity.display_name.trim();
+    if display_name.is_empty() {
+        bail!("display name cannot be empty");
     }
-
-    #[test]
-    fn legacy_plaintext_key_is_ignored_in_identity_metadata() {
-        let file: IdentityFile = serde_json::from_str(
-            r#"{"display_name":"old","created_at":1,"secret_key_hex":"0101010101010101010101010101010101010101010101010101010101010101"}"#,
-        )
-        .unwrap();
-
-        assert_eq!(file.display_name, "old");
+    if display_name.chars().count() > MAX_DISPLAY_NAME_LEN {
+        bail!("display name is too long (max {MAX_DISPLAY_NAME_LEN} characters)");
     }
+    if identity.about_me.chars().count() > MAX_ABOUT_ME_LEN {
+        bail!("about-me text is too long (max {MAX_ABOUT_ME_LEN} characters)");
+    }
+    Ok(())
 }

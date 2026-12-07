@@ -8,6 +8,7 @@ tauri-build = "2.5.3"
 
 [dependencies]
 pal2pal-core = { path = "../core" }
+iroh = "1.4.1"
 serde = { version = "1.0.229", features = ["derive"] }
 tauri = "2.9.5"
 tokio = { version = "1.54.1", features = ["sync"] }

@@ -5,60 +5,494 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Pal2Pal</title>
     <style>
-      body { font: 16px system-ui, sans-serif; margin: 3rem auto; max-width: 48rem; padding: 0 1rem; }
-      input, button { font: inherit; padding: 0.5rem; }
-      #events { border: 1px solid #ccc; height: 14rem; overflow: auto; padding: 0.75rem; white-space: pre-wrap; }
-      #status { margin: 1rem 0; }
+      :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+      body { margin: 2rem auto; max-width: 58rem; padding: 0 1rem; }
+      button, input, select, textarea { font: inherit; padding: 0.5rem; }
+      button { cursor: pointer; }
+      button[aria-selected="true"] { font-weight: 700; }
+      .row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+      .field { display: grid; gap: 0.35rem; margin: 1rem 0; }
+      textarea { box-sizing: border-box; max-width: 100%; width: 100%; }
+      #status { min-height: 1.5rem; overflow-wrap: anywhere; }
+      #workspace { margin-top: 1.5rem; }
+      #tabs { border-bottom: 1px solid #888; display: flex; gap: 0.5rem; }
+      #tabs button { border: 0; border-radius: 0.3rem 0.3rem 0 0; }
+      .panel { padding: 1rem 0; }
+      .messages, #monitor-log { border: 1px solid #888; height: 22rem; list-style: none; margin: 1rem 0; overflow: auto; padding: 0.75rem; }
+      .messages li { border-bottom: 1px solid #8886; padding: 0.6rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .message-meta { color: #888; font-size: 0.85rem; }
+      #monitor-log { font-family: ui-monospace, monospace; white-space: pre-wrap; }
+      .transfer-card { border: 1px solid #888; border-radius: 0.35rem; margin: 0.75rem 0; padding: 0.75rem; }
+      .transfer-card p { margin: 0.4rem 0; overflow-wrap: anywhere; }
+      .transfer-card progress { width: 100%; }
+      .muted { color: #888; }
     </style>
   </head>
   <body>
-    <h1>Pal2Pal</h1>
-    <p id="status">Checking for your identity...</p>
+    <h1>Pal2Pal test UI</h1>
+    <p id="status" role="status">Checking for your identity...</p>
+
     <section id="onboarding" hidden>
-      <h2>Welcome to Pal2Pal!</h2>
-      <label for="display-name">What is your name?</label>
-      <input id="display-name" maxlength="32" />
-      <button id="create-identity">Create identity</button>
+      <h2>Create an identity</h2>
+      <form id="identity-form" class="row">
+        <label for="display-name">Display name</label>
+        <input id="display-name" maxlength="32" required />
+        <button type="submit">Create identity</button>
+      </form>
     </section>
-    <h2>Backend events</h2>
-    <pre id="events"></pre>
+
+    <main id="workspace" hidden>
+      <nav id="tabs" role="tablist" aria-label="Test tools">
+        <button id="tab-invite" role="tab" aria-selected="true" aria-controls="panel-invite" data-tab="invite">Invite</button>
+        <button id="tab-chat" role="tab" aria-selected="false" aria-controls="panel-chat" data-tab="chat">Chat</button>
+        <button id="tab-files" role="tab" aria-selected="false" aria-controls="panel-files" data-tab="files">Files</button>
+        <button id="tab-monitor" role="tab" aria-selected="false" aria-controls="panel-monitor" data-tab="monitor">Monitor</button>
+      </nav>
+
+      <section id="panel-invite" class="panel" role="tabpanel" aria-labelledby="tab-invite">
+        <h2>Invite tickets</h2>
+        <form id="create-ticket-form" class="row">
+          <label for="ticket-uses">Uses</label>
+          <input id="ticket-uses" type="number" min="1" value="1" required />
+          <button type="submit">Create / replace ticket</button>
+        </form>
+        <label class="field" for="created-ticket">Share this ticket with a Pal
+          <textarea id="created-ticket" rows="3" readonly></textarea>
+        </label>
+        <form id="join-ticket-form">
+          <label class="field" for="join-ticket">Join using a ticket
+            <textarea id="join-ticket" rows="3" required></textarea>
+          </label>
+          <button type="submit">Join invite</button>
+        </form>
+      </section>
+
+      <section id="panel-chat" class="panel" role="tabpanel" aria-labelledby="tab-chat" hidden>
+        <h2>Chat</h2>
+        <div class="row">
+          <label for="chat-peer">Pal</label>
+          <select id="chat-peer"></select>
+          <button id="refresh-pals" type="button">Refresh Pals</button>
+          <button id="refresh-history" type="button">Refresh history</button>
+        </div>
+        <p id="chat-empty" class="muted">Add a Pal with an invite ticket to start chatting.</p>
+        <ol id="messages" class="messages" aria-live="polite"></ol>
+        <form id="send-form" class="field">
+          <label for="message-body">Message</label>
+          <textarea id="message-body" rows="3" maxlength="32768" required></textarea>
+          <div><button type="submit">Send</button></div>
+        </form>
+      </section>
+
+      <section id="panel-files" class="panel" role="tabpanel" aria-labelledby="tab-files" hidden>
+        <h2>File transfers</h2>
+        <form id="share-file-form">
+          <label class="field" for="share-path">File path to share
+            <input id="share-path" type="text" required placeholder="C:\path\to\file" />
+          </label>
+          <button type="submit">Share file</button>
+        </form>
+        <label class="field" for="share-ticket">Offer ticket to send to a Pal
+          <textarea id="share-ticket" rows="3" readonly></textarea>
+        </label>
+
+        <div class="row">
+          <h3>Shared offers</h3>
+          <button id="refresh-offers" type="button">Refresh offers</button>
+        </div>
+        <div id="offer-list" aria-live="polite"></div>
+
+        <form id="download-file-form">
+          <label class="field" for="download-ticket">Pal's offer ticket
+            <textarea id="download-ticket" rows="3" required></textarea>
+          </label>
+          <label class="field" for="download-destination">Destination path (optional)
+            <input id="download-destination" type="text" placeholder="Leave blank to use Downloads" />
+          </label>
+          <button type="submit">Start download</button>
+        </form>
+
+        <div class="row">
+          <h3>Transfers</h3>
+          <button id="refresh-transfers" type="button">Refresh</button>
+        </div>
+        <div id="transfer-list" aria-live="polite"></div>
+      </section>
+
+      <section id="panel-monitor" class="panel" role="tabpanel" aria-labelledby="tab-monitor" hidden>
+        <div class="row">
+          <h2>Monitor logs</h2>
+          <button id="clear-monitor" type="button">Clear</button>
+        </div>
+        <p class="muted">Live core events appear here while this window is open.</p>
+        <pre id="monitor-log" aria-live="polite"></pre>
+      </section>
+    </main>
+
     <script>
       const { invoke } = window.__TAURI__.core;
       const { listen } = window.__TAURI__.event;
       const status = document.querySelector("#status");
-      const events = document.querySelector("#events");
+      const onboarding = document.querySelector("#onboarding");
+      const workspace = document.querySelector("#workspace");
+      const peerSelect = document.querySelector("#chat-peer");
+      const messages = document.querySelector("#messages");
+      const monitorLog = document.querySelector("#monitor-log");
+      const transferList = document.querySelector("#transfer-list");
+      const offerList = document.querySelector("#offer-list");
+      const monitorLines = [];
+      let selectedPeer = "";
+      let transferPollingStarted = false;
+      let transferRefreshInProgress = false;
+      let offerRefreshInProgress = false;
 
-      listen("core-event", ({ payload }) => {
-        events.textContent += `${payload}\n`;
-        events.scrollTop = events.scrollHeight;
-      });
+      function setStatus(message) {
+        status.textContent = message;
+      }
 
-      async function startCore(displayName) {
-        status.textContent = "Starting endpoint and services...";
-        try {
-          const endpointId = await invoke("start_core", {
-            displayName
-          });
-          status.textContent = `Core running as ${endpointId}`;
-        } catch (error) {
-          status.textContent = `Could not start core: ${error}`;
+      function showWorkspace(endpointId) {
+        onboarding.hidden = true;
+        workspace.hidden = false;
+        setStatus(`Core running as ${endpointId}`);
+        refreshPals();
+        refreshTransfers();
+        refreshOffers();
+        if (!transferPollingStarted) {
+          transferPollingStarted = true;
+          window.setInterval(() => {
+            if (!workspace.hidden) refreshTransfers();
+          }, 1000);
         }
       }
 
-      document.querySelector("#create-identity").addEventListener("click", () => {
+      async function startCore(displayName) {
+        setStatus("Starting endpoint and services...");
+        try {
+          const endpointId = await invoke("start_core", { displayName });
+          showWorkspace(endpointId);
+        } catch (error) {
+          setStatus(`Could not start core: ${error}`);
+        }
+      }
+
+      function appendMonitorLine(value) {
+        monitorLines.push(String(value));
+        if (monitorLines.length > 500) monitorLines.shift();
+        monitorLog.textContent = monitorLines.join("\n");
+        monitorLog.scrollTop = monitorLog.scrollHeight;
+      }
+
+      function renderMessage(message) {
+        const item = document.createElement("li");
+        const meta = document.createElement("div");
+        meta.className = "message-meta";
+        const time = new Date(Number(message.createdAt)).toLocaleString();
+        meta.textContent = `${message.direction} · ${message.status} · ${time}`;
+        const body = document.createElement("div");
+        body.textContent = message.body;
+        item.append(meta, body);
+        return item;
+      }
+
+      function formatBytes(value) {
+        const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+        let size = value;
+        let unit = 0;
+        while (size >= 1024 && unit < units.length - 1) {
+          size /= 1024;
+          unit += 1;
+        }
+        return `${unit === 0 ? Math.round(size) : size.toFixed(1)} ${units[unit]}`;
+      }
+
+      function renderTransfer(transfer) {
+        const card = document.createElement("article");
+        card.className = "transfer-card";
+        const title = document.createElement("h4");
+        title.textContent = `#${transfer.id} · ${transfer.name} · ${transfer.status}`;
+        card.append(title);
+
+        const progress = document.createElement("progress");
+        progress.max = Math.max(transfer.size, 1);
+        progress.value = transfer.done;
+        card.append(progress);
+
+        const progressText = document.createElement("p");
+        progressText.textContent = `${formatBytes(transfer.done)} / ${formatBytes(transfer.size)}`;
+        card.append(progressText);
+
+        const network = document.createElement("p");
+        const speed = `${formatBytes(transfer.speedBytesPerSec)} /s`;
+        const rtt = transfer.rttMs === null
+          ? "unknown RTT"
+          : `${transfer.rttMs.toFixed(1)} ms RTT`;
+        network.textContent = `${speed} · ${transfer.path} · ${rtt} · from ${transfer.from}`;
+        card.append(network);
+
+        const destination = document.createElement("p");
+        destination.textContent = `Saved to: ${transfer.destination}`;
+        card.append(destination);
+        if (transfer.error) {
+          const error = document.createElement("p");
+          error.textContent = transfer.error;
+          card.append(error);
+        }
+        return card;
+      }
+
+      function renderOffer(offer) {
+        const card = document.createElement("article");
+        card.className = "transfer-card";
+
+        const title = document.createElement("h4");
+        title.textContent = `${offer.name} · ${formatBytes(offer.size)} · ${offer.id}`;
+        card.append(title);
+
+        const path = document.createElement("p");
+        path.textContent = `Shared from: ${offer.path}`;
+        card.append(path);
+
+        const ticket = document.createElement("textarea");
+        ticket.rows = 2;
+        ticket.readOnly = true;
+        ticket.setAttribute("aria-label", `Offer ticket for ${offer.name}`);
+        ticket.value = offer.ticket;
+        card.append(ticket);
+
+        const revoke = document.createElement("button");
+        revoke.type = "button";
+        revoke.textContent = "Revoke offer";
+        revoke.addEventListener("click", async () => {
+          revoke.disabled = true;
+          try {
+            await invoke("revoke_file_offer", { id: offer.id });
+            setStatus(`Revoked offer for ${offer.name}.`);
+            await refreshOffers();
+          } catch (error) {
+            setStatus(`Could not revoke offer: ${error}`);
+            revoke.disabled = false;
+          }
+        });
+        card.append(revoke);
+        return card;
+      }
+
+      async function refreshOffers() {
+        if (workspace.hidden || offerRefreshInProgress) return;
+        offerRefreshInProgress = true;
+        try {
+          const offers = await invoke("list_file_offers");
+          offerList.replaceChildren(...offers.map(renderOffer));
+          if (offers.length === 0) {
+            const empty = document.createElement("p");
+            empty.className = "muted";
+            empty.textContent = "No shared offers.";
+            offerList.append(empty);
+          }
+        } catch (error) {
+          setStatus(`Could not load shared offers: ${error}`);
+        } finally {
+          offerRefreshInProgress = false;
+        }
+      }
+
+      async function refreshTransfers() {
+        if (workspace.hidden || transferRefreshInProgress) return;
+        transferRefreshInProgress = true;
+        try {
+          const transfers = await invoke("list_transfers");
+          transferList.replaceChildren(...transfers.map(renderTransfer));
+          if (transfers.length === 0) {
+            const empty = document.createElement("p");
+            empty.className = "muted";
+            empty.textContent = "No transfers yet.";
+            transferList.append(empty);
+          }
+        } catch (error) {
+          setStatus(`Could not load transfers: ${error}`);
+        } finally {
+          transferRefreshInProgress = false;
+        }
+      }
+
+      async function refreshHistory() {
+        if (!selectedPeer) {
+          messages.replaceChildren();
+          return;
+        }
+        try {
+          const history = await invoke("get_chat_history", {
+            endpointId: selectedPeer,
+            limit: 100
+          });
+          messages.replaceChildren(...history.map(renderMessage));
+          messages.scrollTop = messages.scrollHeight;
+        } catch (error) {
+          setStatus(`Could not load chat history: ${error}`);
+        }
+      }
+
+      async function refreshPals() {
+        try {
+          const pals = await invoke("list_pals");
+          const previous = selectedPeer;
+          peerSelect.replaceChildren();
+          for (const pal of pals) {
+            const option = document.createElement("option");
+            option.value = pal.endpoint_id;
+            option.textContent = `${pal.display_name} (${pal.endpoint_id})`;
+            peerSelect.append(option);
+          }
+          selectedPeer = pals.some((pal) => pal.endpoint_id === previous)
+            ? previous
+            : (pals[0]?.endpoint_id ?? "");
+          peerSelect.value = selectedPeer;
+          document.querySelector("#chat-empty").hidden = pals.length > 0;
+          document.querySelector("#send-form").hidden = pals.length === 0;
+          if (selectedPeer) {
+            await invoke("start_chat", { endpointId: selectedPeer });
+            await refreshHistory();
+          } else {
+            messages.replaceChildren();
+          }
+        } catch (error) {
+          setStatus(`Could not load Pals: ${error}`);
+        }
+      }
+
+      document.querySelectorAll("[role='tab']").forEach((tab) => {
+        tab.addEventListener("click", () => {
+          for (const other of document.querySelectorAll("[role='tab']")) {
+            const active = other === tab;
+            other.setAttribute("aria-selected", String(active));
+            document.querySelector(`#panel-${other.dataset.tab}`).hidden = !active;
+          }
+          if (tab.dataset.tab === "chat") refreshPals();
+          if (tab.dataset.tab === "files") {
+            refreshTransfers();
+            refreshOffers();
+          }
+        });
+      });
+
+      document.querySelector("#identity-form").addEventListener("submit", (event) => {
+        event.preventDefault();
         startCore(document.querySelector("#display-name").value);
+      });
+
+      document.querySelector("#create-ticket-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const uses = document.querySelector("#ticket-uses").valueAsNumber;
+        try {
+          const ticket = await invoke("create_invite_ticket", { uses });
+          document.querySelector("#created-ticket").value = ticket;
+          setStatus("Invite ticket ready. Replacing it invalidates the previous ticket.");
+        } catch (error) {
+          setStatus(`Could not create invite ticket: ${error}`);
+        }
+      });
+
+      document.querySelector("#join-ticket-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const ticket = document.querySelector("#join-ticket").value.trim();
+        try {
+          await invoke("join_invite_ticket", { ticket });
+          document.querySelector("#join-ticket").value = "";
+          await refreshPals();
+          setStatus("Invite accepted; the Pal was added.");
+        } catch (error) {
+          setStatus(`Could not join invite: ${error}`);
+        }
+      });
+
+      document.querySelector("#refresh-pals").addEventListener("click", refreshPals);
+      document.querySelector("#refresh-history").addEventListener("click", refreshHistory);
+      peerSelect.addEventListener("change", async () => {
+        selectedPeer = peerSelect.value;
+        if (selectedPeer) {
+          try {
+            await invoke("start_chat", { endpointId: selectedPeer });
+          } catch (error) {
+            setStatus(`Could not start conversation: ${error}`);
+          }
+        }
+        await refreshHistory();
+      });
+
+      document.querySelector("#send-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!selectedPeer) return;
+        const bodyInput = document.querySelector("#message-body");
+        const body = bodyInput.value.trim();
+        if (!body) return;
+        try {
+          await invoke("send_chat_message", { endpointId: selectedPeer, body });
+          bodyInput.value = "";
+          await refreshHistory();
+        } catch (error) {
+          setStatus(`Could not send message: ${error}`);
+        }
+      });
+
+      document.querySelector("#share-file-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const path = document.querySelector("#share-path").value.trim();
+        setStatus("Hashing file and creating offer...");
+        try {
+          const result = await invoke("share_file", { path });
+          document.querySelector("#share-ticket").value = result.ticket;
+          setStatus(`Sharing ${result.name} (${formatBytes(result.size)}). Send the offer ticket to a Pal.`);
+          await refreshOffers();
+        } catch (error) {
+          setStatus(`Could not share file: ${error}`);
+        }
+      });
+
+      document.querySelector("#download-file-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const ticket = document.querySelector("#download-ticket").value.trim();
+        const destination = document.querySelector("#download-destination").value.trim() || null;
+        try {
+          const id = await invoke("start_file_download", { ticket, destination });
+          setStatus(`Transfer #${id} started.`);
+          await refreshTransfers();
+        } catch (error) {
+          setStatus(`Could not start download: ${error}`);
+        }
+      });
+
+      document.querySelector("#refresh-transfers").addEventListener("click", refreshTransfers);
+      document.querySelector("#refresh-offers").addEventListener("click", refreshOffers);
+
+      document.querySelector("#clear-monitor").addEventListener("click", () => {
+        monitorLines.length = 0;
+        monitorLog.textContent = "";
       });
 
       async function initialize() {
         try {
+          await listen("core-event", ({ payload }) => appendMonitorLine(payload));
+          await listen("core-event-lagged", ({ payload }) => {
+            appendMonitorLine(`Missed ${payload} monitor events.`);
+          });
+          await listen("chat-event", async ({ payload }) => {
+            const message = payload.message;
+            if (message?.peer === selectedPeer) await refreshHistory();
+            if (payload.kind === "new_message") {
+              appendMonitorLine(`Chat ${message.direction} from ${message.peer}: ${message.body}`);
+            }
+          });
+          await listen("chat-event-lagged", ({ payload }) => {
+            appendMonitorLine(`Missed ${payload} chat events; refresh history to sync.`);
+          });
           if (await invoke("identity_exists")) {
             await startCore(null);
           } else {
-            document.querySelector("#onboarding").hidden = false;
-            status.textContent = "Welcome to Pal2Pal!";
+            onboarding.hidden = false;
+            setStatus("Welcome to Pal2Pal. Create an identity to start.");
           }
         } catch (error) {
-          status.textContent = `Could not load identity: ${error}`;
+          setStatus(`Could not initialize the app: ${error}`);
         }
       }
 

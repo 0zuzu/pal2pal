@@ -1,4 +1,8 @@
-use std::{fs, io::ErrorKind, path::PathBuf};
+use std::{
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
+    path::PathBuf,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
@@ -163,7 +167,22 @@ impl Pals {
             pals: pals.to_vec(),
         };
         let contents = serde_json::to_string_pretty(&file)?;
-        fs::write(&self.path, contents)
-            .with_context(|| format!("failed to write {}", self.path.display()))
+        let temporary_path = self.path.with_extension("json.tmp");
+        let write_result = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temporary_path)?;
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&temporary_path, &self.path)?;
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temporary_path);
+            return Err(error).with_context(|| format!("failed to update {}", self.path.display()));
+        }
+        Ok(())
     }
 }

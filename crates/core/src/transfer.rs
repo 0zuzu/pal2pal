@@ -5,9 +5,10 @@
 //! * **Main store**: one persistent iroh-blobs `FsStore` that only knows the files WE share
 //!   (hashes and hash trees, never copies of the files). Files are identified by their
 //!   BLAKE3 hash, and data is verified while it streams in.
-//! * **Sharing** (sender): `share` hashes the file and registers an *offer*. With
-//!   `ImportMode::TryReference` the store points at your original file instead of copying
-//!   it, so the file must stay where it is, unchanged, while it is shared.
+//! * **Sharing** (sender): `share` hashes the file and registers an *offer*. Offers and
+//!   their paths are persisted in the blob-store folder and, by default, reinstated when
+//!   the service starts. With `ImportMode::TryReference` the store points at your original
+//!   file instead of copying it, so the file must stay where it is, unchanged, while shared.
 //! * **Offer**: a small description (id, hash, size, name). On the CLI it travels as a
 //!   copy/paste *ticket* that also says who made it. In the next milestone the same `Offer`
 //!   will travel inside a chat frame instead.
@@ -48,10 +49,10 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::{
     Endpoint, EndpointId,
     endpoint::{Connection, ConnectionError, QuicTransportConfig, VarInt},
@@ -70,7 +71,12 @@ use iroh_blobs::{
     },
 };
 use n0_future::StreamExt;
-use tokio::{sync::RwLock, task::AbortHandle};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Mutex as AsyncMutex, RwLock},
+    task::AbortHandle,
+};
 
 use crate::{
     address_cache::{PalAddressBuilder, PeerAddressCache, unix_now},
@@ -90,10 +96,12 @@ const GC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_NAME_LEN: usize = 200;
 const BLOB_STORE_DIR_ENV: &str = "PAL2PAL_BLOB_STORE_DIR";
 const DOWNLOAD_DIR_ENV: &str = "PAL2PAL_DOWNLOAD_DIR";
+const OFFER_MANIFEST_FILE_NAME: &str = "offers.json";
+const OFFER_MANIFEST_VERSION: u32 = 1;
 
 /// Largest file allowed over a relay. Public relays are shared infrastructure, so bigger
 /// files must go over a direct connection.
-pub const RELAY_MAX_BYTES: u64 = 99999 * 1024 * 1024; //temp disabled
+pub const RELAY_MAX_BYTES: u64 = 99999 * 1024 * 1024; // Temporary high threshold while path detection is unreliable.
 /// iroh usually starts on a relay and switches to a direct path a moment later. For files
 /// over the limit we wait this long for that switch before treating the connection as
 /// relayed, and a direct connection that falls back to a relay for this long is cut.
@@ -110,6 +118,18 @@ const CLOSE_RELAY_LIMIT: u32 = 0x7003;
 const REFUSAL_CODES: std::ops::RangeInclusive<u64> = 0x7001..=0x70ff;
 /// QUIC limits the size of a close reason; stay well below it.
 const MAX_REASON_LEN: usize = 180;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PersistedOffer {
+    offer: Offer,
+    path: PathBuf,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct OfferManifest {
+    version: u32,
+    offers: Vec<PersistedOffer>,
+}
 
 // ---------------------------------------------------------------------------
 // Downloads
@@ -144,6 +164,9 @@ pub struct DownloadInfo {
     /// Bytes we have so far (includes data from earlier attempts).
     pub done: u64,
     pub state: DownloadState,
+    pub speed_bytes_per_sec: u64,
+    pub path_kind: PathKind,
+    pub rtt: Option<Duration>,
     /// Lets `shutdown` stop the background task.
     abort: Option<AbortHandle>,
 }
@@ -167,9 +190,101 @@ pub struct TransferService {
     partial_root: PathBuf,
     /// Files we are sharing.
     offers: OfferRegistry,
+    offer_manifest_path: PathBuf,
+    offer_state_lock: AsyncMutex<()>,
     /// Every download since the app started, by transfer id.
     downloads: Mutex<BTreeMap<u64, DownloadInfo>>,
     next_transfer_id: AtomicU64,
+}
+
+async fn read_offer_manifest(path: &Path) -> Result<Vec<PersistedOffer>> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("cannot read offer manifest {}", path.display()));
+        }
+    };
+    let manifest: OfferManifest =
+        serde_json::from_slice(&bytes).context("offer manifest is invalid")?;
+    ensure!(
+        manifest.version == OFFER_MANIFEST_VERSION,
+        "unsupported offer manifest version {}",
+        manifest.version
+    );
+    Ok(manifest.offers)
+}
+
+async fn write_offer_manifest(path: &Path, offers: &[PersistedOffer]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("offer manifest path has no parent"))?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .with_context(|| format!("cannot create offer manifest folder {}", parent.display()))?;
+    let contents = serde_json::to_vec_pretty(&OfferManifest {
+        version: OFFER_MANIFEST_VERSION,
+        offers: offers.to_vec(),
+    })
+    .context("cannot serialize offer manifest")?;
+    let temp_path = path.with_extension("json.tmp");
+    let mut file = tokio::fs::File::create(&temp_path)
+        .await
+        .with_context(|| format!("cannot create {}", temp_path.display()))?;
+    file.write_all(&contents)
+        .await
+        .with_context(|| format!("cannot write {}", temp_path.display()))?;
+    file.sync_all()
+        .await
+        .with_context(|| format!("cannot flush {}", temp_path.display()))?;
+    drop(file);
+    tokio::fs::rename(&temp_path, path)
+        .await
+        .with_context(|| format!("cannot replace offer manifest {}", path.display()))?;
+    Ok(())
+}
+
+async fn restore_offer(store: &FsStore, persisted: &PersistedOffer) -> Result<OutgoingOffer> {
+    let before = tokio::fs::metadata(&persisted.path)
+        .await
+        .with_context(|| format!("cannot read {}", persisted.path.display()))?;
+    ensure!(
+        before.is_file(),
+        "{} is no longer a file",
+        persisted.path.display()
+    );
+    let tag = offer_tag(&persisted.offer.id);
+    let content = store
+        .blobs()
+        .add_path_with_opts(AddPathOptions {
+            path: persisted.path.clone(),
+            format: BlobFormat::Raw,
+            mode: ImportMode::TryReference,
+        })
+        .with_named_tag(&tag)
+        .await
+        .with_context(|| format!("cannot rehash {}", persisted.path.display()))?;
+    let after = tokio::fs::metadata(&persisted.path)
+        .await
+        .with_context(|| format!("cannot read {}", persisted.path.display()))?;
+    ensure!(
+        before.len() == after.len() && before.modified().ok() == after.modified().ok(),
+        "{} changed while its offer was being restored",
+        persisted.path.display()
+    );
+    ensure!(
+        content.hash == persisted.offer.hash && after.len() == persisted.offer.size,
+        "{} no longer matches its saved offer",
+        persisted.path.display()
+    );
+    Ok(OutgoingOffer::new(
+        persisted.offer.clone(),
+        persisted.path.clone(),
+        tag,
+        after.len(),
+        after.modified().ok(),
+    ))
 }
 
 impl TransferService {
@@ -181,7 +296,16 @@ impl TransferService {
         monitor: Monitor,
         store_dir: &Path,
     ) -> Result<Arc<Self>> {
-        Self::start_with_download_dir(endpoint, pals, address_cache, monitor, store_dir, None).await
+        Self::start_with_download_dir(
+            endpoint,
+            pals,
+            address_cache,
+            monitor,
+            store_dir,
+            None,
+            true,
+        )
+        .await
     }
 
     pub async fn start_with_download_dir(
@@ -191,6 +315,7 @@ impl TransferService {
         monitor: Monitor,
         store_dir: &Path,
         configured_download_dir: Option<&Path>,
+        auto_reinstate_offers: bool,
     ) -> Result<Arc<Self>> {
         tokio::fs::create_dir_all(store_dir)
             .await
@@ -205,8 +330,14 @@ impl TransferService {
             .await
             .context("cannot open the blob store")?;
 
-        // Offers live in memory only (for now), so tags left by a previous run protect
-        // files nobody can ask for any more. Drop them.
+        let offer_manifest_path = store_dir.join(OFFER_MANIFEST_FILE_NAME);
+        let persisted_offers = if auto_reinstate_offers {
+            read_offer_manifest(&offer_manifest_path).await?
+        } else {
+            Vec::new()
+        };
+
+        // Clear stale tags before restoring the offers that are still valid.
         store.tags().delete_prefix("offer/").await?;
         // Earlier versions downloaded into this store and protected the data with `dl/`
         // tags. Downloads live next to their destination now, so release that old data too.
@@ -219,6 +350,37 @@ impl TransferService {
             .with_context(|| format!("cannot create {}", partial_root.display()))?;
 
         let offers = OfferRegistry::new();
+        if auto_reinstate_offers && !persisted_offers.is_empty() {
+            let mut restored = Vec::new();
+            for persisted in persisted_offers {
+                let id = hex::encode(persisted.offer.id);
+                match restore_offer(&store, &persisted).await {
+                    Ok(outgoing) => {
+                        if let Err(existing) = offers.insert_if_unique_hash(outgoing.clone()) {
+                            store.tags().delete(&outgoing.tag).await?;
+                            monitor.log(format!(
+                                "skipped restored offer={} because its content duplicates offer={}",
+                                id,
+                                hex::encode(existing)
+                            ));
+                        } else {
+                            restored.push(persisted);
+                            monitor.log(format!("restored file offer={id}"));
+                        }
+                    }
+                    Err(error) => {
+                        store.tags().delete(&offer_tag(&persisted.offer.id)).await?;
+                        monitor.log(format!(
+                            "could not restore file offer={} path={} error={error:#}",
+                            id,
+                            persisted.path.display()
+                        ));
+                    }
+                }
+            }
+            write_offer_manifest(&offer_manifest_path, &restored).await?;
+        }
+
         let download_dir = match configured_download_dir {
             Some(path) => path.to_path_buf(),
             None => default_download_dir(store_dir.parent().unwrap_or(store_dir))?,
@@ -249,6 +411,8 @@ impl TransferService {
             download_dir,
             partial_root,
             offers,
+            offer_manifest_path,
+            offer_state_lock: AsyncMutex::new(()),
             downloads: Mutex::new(BTreeMap::new()),
             next_transfer_id: AtomicU64::new(1),
         }))
@@ -343,21 +507,44 @@ impl TransferService {
             name,
         };
 
+        let _offer_state = self.offer_state_lock.lock().await;
+        if let Some(existing) = self.offers.find_by_path(&path) {
+            self.store.tags().delete(&tag).await?;
+            bail!(
+                "{} is already shared (offer {}); `unshare` it first",
+                path.display(),
+                short_id(&existing)
+            );
+        }
+
         // The same content must not be offered twice, even from a different path or under
         // a different name. Checking and inserting under one lock keeps this airtight.
-        if let Err(existing) = self.offers.insert_if_unique_hash(OutgoingOffer::new(
+        let outgoing = OutgoingOffer::new(
             offer.clone(),
             path.clone(),
             tag.clone(),
             hashed_meta.len(),
             hashed_meta.modified().ok(),
-        )) {
+        );
+        if let Err(existing) = self.offers.insert_if_unique_hash(outgoing) {
             // The tag we just made is redundant; the existing offer keeps the data alive.
             self.store.tags().delete(&tag).await?;
             bail!(
                 "this file is already shared (offer {}); `unshare` it first",
                 short_id(&existing)
             );
+        }
+        if let Err(error) = self.persist_offers().await {
+            let removed = self
+                .offers
+                .remove_by_prefix(&hex::encode(id))
+                .context("could not roll back an offer after persistence failed")?;
+            self.store
+                .tags()
+                .delete(&removed.tag)
+                .await
+                .context("could not release a file after offer persistence failed")?;
+            return Err(error).context("could not persist file offer");
         }
 
         self.monitor.log(format!(
@@ -378,11 +565,35 @@ impl TransferService {
         self.offers.list()
     }
 
+    async fn persist_offers(&self) -> Result<()> {
+        let persisted = self
+            .offers
+            .list()
+            .into_iter()
+            .map(|outgoing| PersistedOffer {
+                offer: outgoing.offer,
+                path: outgoing.path,
+            })
+            .collect::<Vec<_>>();
+        write_offer_manifest(&self.offer_manifest_path, &persisted).await
+    }
+
     /// Stops sharing an offer. `id_prefix` is the start of its hex id (as printed by `offers`).
     /// New requests are refused right away. A transfer that is already running is not
     /// interrupted yet; that comes with the chat integration.
     pub async fn unshare(&self, id_prefix: &str) -> Result<OutgoingOffer> {
+        let _offer_state = self.offer_state_lock.lock().await;
         let removed = self.offers.remove_by_prefix(id_prefix)?;
+        if let Err(error) = self.persist_offers().await {
+            if let Err(existing) = self.offers.insert_if_unique_hash(removed.clone()) {
+                return Err(anyhow!(
+                    "could not save offer revocation ({error:#}) or restore offer {}; duplicate offer {} exists",
+                    short_id(&removed.offer.id),
+                    short_id(&existing)
+                ));
+            }
+            return Err(error).context("could not persist offer revocation");
+        }
         // Releasing the tag lets the store reclaim the data (it only ever references your
         // original file; it never deletes it).
         self.store.tags().delete(&removed.tag).await?;
@@ -442,6 +653,9 @@ impl TransferService {
                     dest: dest.clone(),
                     done: 0,
                     state: DownloadState::Starting,
+                    speed_bytes_per_sec: 0,
+                    path_kind: PathKind::Unknown,
+                    rtt: None,
                     abort: None,
                 },
             );
@@ -581,6 +795,10 @@ impl TransferService {
             }
             let started = tokio::time::Instant::now();
             let path = path_snapshot(&connection);
+            self.update_download(info.id, |download| {
+                download.path_kind = path.kind;
+                download.rtt = path.rtt;
+            });
             self.monitor.log(format!(
                 "transfer #{} fetching path={:?} rtt={:?}",
                 info.id, path.kind, path.rtt
@@ -590,14 +808,35 @@ impl TransferService {
             let pull = async {
                 let mut finished = false;
                 let mut last_reported_bytes = 0u64;
+                let mut last_reported_total = already;
+                let mut last_reported_at = Instant::now();
                 while let Some(item) = progress.next().await {
                     match item {
                         // Bytes received by THIS request; throttle updates to every 256 KiB to avoid lock contention.
                         GetProgressItem::Progress(bytes) => {
-                            if bytes == 0 || bytes.saturating_sub(last_reported_bytes) >= 256 * 1024
+                            let now = Instant::now();
+                            if bytes == 0
+                                || bytes.saturating_sub(last_reported_bytes) >= 256 * 1024
+                                || now.duration_since(last_reported_at)
+                                    >= Duration::from_millis(500)
                             {
+                                let elapsed = now
+                                    .duration_since(last_reported_at)
+                                    .as_secs_f64()
+                                    .max(0.001);
                                 last_reported_bytes = bytes;
-                                self.update_download(info.id, |d| d.done = already + bytes);
+                                last_reported_at = now;
+                                let total_done = already.saturating_add(bytes);
+                                let speed = (total_done.saturating_sub(last_reported_total) as f64
+                                    / elapsed) as u64;
+                                last_reported_total = total_done;
+                                let path = path_snapshot(&connection);
+                                self.update_download(info.id, |download| {
+                                    download.speed_bytes_per_sec = speed;
+                                    download.done = total_done;
+                                    download.path_kind = path.kind;
+                                    download.rtt = path.rtt;
+                                });
                             }
                         }
                         GetProgressItem::Done(_) => {
@@ -642,6 +881,11 @@ impl TransferService {
             let secs = started.elapsed().as_secs_f64().max(0.001);
             let fetched = info.offer.size.saturating_sub(already);
             let path = path_snapshot(&connection);
+            self.update_download(info.id, |download| {
+                download.speed_bytes_per_sec = (fetched as f64 / secs) as u64;
+                download.path_kind = path.kind;
+                download.rtt = path.rtt;
+            });
             self.monitor.log(format!(
                 "transfer #{} fetched {} in {secs:.1}s = {}/s, path={:?} rtt={:?}",
                 info.id,
@@ -715,7 +959,7 @@ impl TransferService {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PathKind {
+pub enum PathKind {
     Direct,
     Relay,
     /// No path selected yet (the connection is still being set up).
@@ -1358,6 +1602,86 @@ mod tests {
         assert!(OfferTicket::decode(&"x".repeat(4097)).is_err());
     }
 
+    #[tokio::test]
+    async fn offer_manifest_persists_offer_details_and_replaces_old_state() {
+        let root = std::env::temp_dir().join(format!(
+            "pal2pal-offer-manifest-test-{}",
+            hex::encode(new_offer_id())
+        ));
+        let path = root.join(OFFER_MANIFEST_FILE_NAME);
+        let saved = PersistedOffer {
+            offer: Offer {
+                id: [4u8; 16],
+                hash: Hash::new(b"shared bytes"),
+                size: 12,
+                name: "shared.txt".to_owned(),
+            },
+            path: root.join("shared.txt"),
+        };
+
+        write_offer_manifest(&path, std::slice::from_ref(&saved))
+            .await
+            .unwrap();
+        let loaded = read_offer_manifest(&path).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].offer.id, saved.offer.id);
+        assert_eq!(loaded[0].offer.hash, saved.offer.hash);
+        assert_eq!(loaded[0].offer.size, saved.offer.size);
+        assert_eq!(loaded[0].offer.name, saved.offer.name);
+        assert_eq!(loaded[0].path, saved.path);
+
+        write_offer_manifest(&path, &[]).await.unwrap();
+        assert!(read_offer_manifest(&path).await.unwrap().is_empty());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_offer_is_restored_only_when_the_file_still_matches() {
+        let root = std::env::temp_dir().join(format!(
+            "pal2pal-offer-restore-test-{}",
+            hex::encode(new_offer_id())
+        ));
+        let store_dir = root.join("store");
+        let file_path = root.join("shared.txt");
+        let contents = b"shared bytes";
+        tokio::fs::create_dir_all(&store_dir).await.unwrap();
+        tokio::fs::write(&file_path, contents).await.unwrap();
+        let store = FsStore::load_with_opts(store_dir.join("blobs.db"), Options::new(&store_dir))
+            .await
+            .unwrap();
+        let saved = PersistedOffer {
+            offer: Offer {
+                id: [5u8; 16],
+                hash: Hash::new(contents),
+                size: contents.len() as u64,
+                name: "shared.txt".to_owned(),
+            },
+            path: file_path.clone(),
+        };
+
+        let restored = restore_offer(&store, &saved).await.unwrap();
+        assert!(restored.file_unchanged());
+
+        tokio::fs::write(&file_path, b"changed data").await.unwrap();
+        let changed = PersistedOffer {
+            offer: Offer {
+                id: [6u8; 16],
+                ..saved.offer
+            },
+            path: file_path,
+        };
+        assert!(restore_offer(&store, &changed).await.is_err());
+        store.tags().delete(&restored.tag).await.unwrap();
+        store
+            .tags()
+            .delete(&offer_tag(&changed.offer.id))
+            .await
+            .unwrap();
+        store.shutdown().await.unwrap();
+        drop(store);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
     #[test]
     fn destinations_never_depend_on_the_current_folder() {
         let downloads = std::env::temp_dir().join("pal2pal-test-downloads-does-not-exist");
@@ -1410,7 +1734,7 @@ mod tests {
         let reason = relay_limit_reason(&"x".repeat(500), 50 * 1024 * 1024);
         assert!(reason.len() < MAX_REASON_LEN + 100);
         assert!(reason.contains("50.0 MiB"));
-        assert!(reason.contains("20.0 MiB"));
+        assert!(reason.contains(&format_size(RELAY_MAX_BYTES)));
         assert_eq!(clip_name(&"y".repeat(100)).chars().count(), 40);
     }
 

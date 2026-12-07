@@ -56,6 +56,7 @@ impl Default for NetworkConfig {
 pub struct FilesConfig {
     /// None = use the platform's default downloads folder.
     pub download_dir: Option<PathBuf>,
+    /// Restore saved file offers when the transfer service starts.
     pub auto_reinstate_offers: bool,
 }
 
