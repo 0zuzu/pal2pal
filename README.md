@@ -6,8 +6,6 @@ Pal2Pal is a desktop app for peer-to-peer file transfer and messaging between tr
 
 Open **Invite**, create a labeled ticket, and share its link. The invitee opens the link and confirms your profile. Accepted Pals can chat and share files.
 
-Interrupted downloads keep their verified. Unfinished downloads resume on startup by default (`files.auto_resume_downloads = false` disables startup resumption).
-
 ## Development
 
 Install the [Rust toolchain](https://www.rust-lang.org/tools/install), the platform prerequisites for [Tauri 2](https://v2.tauri.app/start/prerequisites/), and the Tauri CLI:
