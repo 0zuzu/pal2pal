@@ -7,15 +7,16 @@ use std::{
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::EndpointId;
+use iroh::{EndpointAddr, EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::fs;
 use tokio_rusqlite::{
     Connection, params,
     rusqlite::{self, OptionalExtension, Row, Transaction, types::Type},
 };
 
-use crate::crypto::StorageKey;
+use crate::{crypto::StorageKey, pals::PalProfile};
 
 const DATABASE_FILE_NAME: &str = "messages-v2.sqlite3";
 const SCHEMA: &str = "
@@ -32,9 +33,44 @@ CREATE INDEX IF NOT EXISTS messages_peer_created_at
     ON messages (peer, created_at, id);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_search
     USING fts5(peer UNINDEXED, id UNINDEXED, body, tokenize = 'unicode61');
+CREATE TABLE IF NOT EXISTS meeting_key (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    secret_key BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meeting_tickets (
+    ticket_id TEXT PRIMARY KEY,
+    secret BLOB NOT NULL,
+    relay_url TEXT NOT NULL,
+    label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    uses_total INTEGER NOT NULL DEFAULT 1,
+    uses_consumed INTEGER NOT NULL DEFAULT 0,
+    closed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS meeting_requests (
+    request_id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'declined')),
+    invitee_profile TEXT NOT NULL,
+    invitee_main_addr TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    decided_at INTEGER,
+    acked INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS meeting_requests_ticket_state
+    ON meeting_requests (ticket_id, state);
+CREATE TABLE IF NOT EXISTS outgoing_invites (
+    request_id TEXT PRIMARY KEY,
+    ticket TEXT NOT NULL,
+    issuer_profile TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state = 'awaiting_issuer'),
+    created_at INTEGER NOT NULL,
+    give_up_at INTEGER NOT NULL
+);
 ";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 #[cfg(test)]
 static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +100,44 @@ pub struct ChatMessage {
 }
 
 pub(crate) struct MessageStore {
+    db: Connection,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StoredTicket {
+    pub ticket_id: [u8; 16],
+    pub secret: [u8; 32],
+    pub relay_url: RelayUrl,
+    pub label: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub uses_total: u64,
+    pub uses_consumed: u64,
+    pub closed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StoredRequest {
+    pub request_id: [u8; 16],
+    pub ticket_id: [u8; 16],
+    pub state: String,
+    pub invitee_profile: PalProfile,
+    pub invitee_main_addr: EndpointAddr,
+    pub created_at: u64,
+    pub ticket_label: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OutgoingInvite {
+    pub request_id: [u8; 16],
+    pub ticket: String,
+    pub issuer_profile: PalProfile,
+    pub created_at: u64,
+    pub give_up_at: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct MeetingStore {
     db: Connection,
 }
 
@@ -120,6 +194,12 @@ impl MessageStore {
         })?;
 
         Ok(std::sync::Arc::new(Self { db }))
+    }
+
+    pub(crate) fn meeting_store(&self) -> MeetingStore {
+        MeetingStore {
+            db: self.db.clone(),
+        }
     }
 
     pub(crate) async fn insert_outgoing(
@@ -302,6 +382,627 @@ impl MessageStore {
             })
             .collect()
     }
+}
+
+impl MeetingStore {
+    #[cfg(test)]
+    pub(crate) async fn open_in_memory() -> Result<Self> {
+        let db = Connection::open_in_memory().await?;
+        db.call(|connection| -> Result<()> {
+            connection.execute_batch(SCHEMA)?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| anyhow!("failed to initialize in-memory meeting store: {error}"))?;
+        Ok(Self { db })
+    }
+
+    pub(crate) async fn get_or_create_meeting_key(&self, generated: [u8; 32]) -> Result<[u8; 32]> {
+        Ok(self
+            .db
+            .call(move |connection| -> Result<[u8; 32]> {
+                let transaction = connection.unchecked_transaction()?;
+                let existing: Option<Vec<u8>> = transaction
+                    .query_row(
+                        "SELECT secret_key FROM meeting_key WHERE singleton = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let key = if let Some(existing) = existing {
+                    existing.try_into().map_err(|value: Vec<u8>| {
+                        anyhow!("meeting key has an invalid length: {}", value.len())
+                    })?
+                } else {
+                    transaction.execute(
+                        "INSERT INTO meeting_key (singleton, secret_key) VALUES (1, ?1)",
+                        [generated.as_slice()],
+                    )?;
+                    generated
+                };
+                transaction.commit()?;
+                Ok(key)
+            })
+            .await
+            .map_err(|error| anyhow!("failed to load meeting endpoint key: {error}"))?)
+    }
+
+    pub(crate) async fn meeting_key(&self) -> Result<Option<[u8; 32]>> {
+        let key = self
+            .db
+            .call(|connection| {
+                connection
+                    .query_row(
+                        "SELECT secret_key FROM meeting_key WHERE singleton = 1",
+                        [],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()
+            })
+            .await
+            .map_err(|error| anyhow!("failed to load meeting endpoint key: {error}"))?;
+        key.map(|key| {
+            key.try_into().map_err(|value: Vec<u8>| {
+                anyhow!("meeting key has an invalid length: {}", value.len())
+            })
+        })
+        .transpose()
+    }
+
+    pub(crate) async fn delete_meeting_key(&self) -> Result<()> {
+        self.db
+            .call(|connection| -> rusqlite::Result<()> {
+                connection.execute("DELETE FROM meeting_key WHERE singleton = 1", [])?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| anyhow!("failed to remove meeting endpoint key: {error}"))
+    }
+
+    pub(crate) async fn create_ticket(&self, ticket: StoredTicket) -> Result<()> {
+        self.db
+            .call(move |connection| -> rusqlite::Result<()> {
+                connection.execute(
+                    "INSERT INTO meeting_tickets
+                     (ticket_id, secret, relay_url, label, created_at, expires_at, uses_total, uses_consumed, closed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0)",
+                    params![
+                        hex::encode(ticket.ticket_id),
+                        ticket.secret.as_slice(),
+                        ticket.relay_url.to_string(),
+                        ticket.label,
+                        to_db_i64(ticket.created_at)?,
+                        to_db_i64(ticket.expires_at)?,
+                        to_db_i64(ticket.uses_total)?,
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| anyhow!("failed to save meeting ticket: {error}"))
+    }
+
+    pub(crate) async fn get_ticket(&self, ticket_id: [u8; 16]) -> Result<Option<StoredTicket>> {
+        self.db
+            .call(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT ticket_id, secret, label, created_at, expires_at, uses_total,
+                                uses_consumed, closed, relay_url
+                         FROM meeting_tickets WHERE ticket_id = ?1",
+                        [hex::encode(ticket_id)],
+                        row_to_ticket,
+                    )
+                    .optional()
+            })
+            .await
+            .context("failed to load meeting ticket")
+    }
+
+    pub(crate) async fn list_tickets(&self) -> Result<Vec<StoredTicket>> {
+        self.db
+            .call(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT ticket_id, secret, label, created_at, expires_at, uses_total,
+                            uses_consumed, closed, relay_url
+                     FROM meeting_tickets ORDER BY created_at DESC, ticket_id",
+                )?;
+                let rows = statement.query_map([], row_to_ticket)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .context("failed to list meeting tickets")
+    }
+
+    pub(crate) async fn remove_inactive_tickets(&self, now: u64) -> Result<Vec<StoredTicket>> {
+        self.db
+            .call(move |connection| -> rusqlite::Result<Vec<StoredTicket>> {
+                let transaction = connection.unchecked_transaction()?;
+                let inactive = {
+                    let mut statement = transaction.prepare(
+                        "SELECT t.ticket_id, t.secret, t.label, t.created_at, t.expires_at,
+                                t.uses_total, t.uses_consumed, t.closed, t.relay_url
+                         FROM meeting_tickets t
+                         WHERE (t.expires_at <= ?1 OR t.closed != 0
+                                OR t.uses_consumed >= t.uses_total)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM meeting_requests r WHERE r.ticket_id = t.ticket_id
+                           )",
+                    )?;
+                    let rows = statement.query_map([to_db_i64(now)?], row_to_ticket)?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                for ticket in &inactive {
+                    transaction.execute(
+                        "DELETE FROM meeting_tickets WHERE ticket_id = ?1",
+                        [hex::encode(ticket.ticket_id)],
+                    )?;
+                }
+                transaction.commit()?;
+                Ok(inactive)
+            })
+            .await
+            .map_err(|error| anyhow!("failed to remove inactive meeting tickets: {error}"))
+    }
+
+    pub(crate) async fn get_request(&self, request_id: [u8; 16]) -> Result<Option<StoredRequest>> {
+        self.db
+            .call(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT r.request_id, r.ticket_id, r.state, r.invitee_profile,
+                                r.invitee_main_addr, r.created_at, t.label
+                         FROM meeting_requests r
+                         JOIN meeting_tickets t ON t.ticket_id = r.ticket_id
+                         WHERE r.request_id = ?1",
+                        [hex::encode(request_id)],
+                        row_to_request,
+                    )
+                    .optional()
+            })
+            .await
+            .context("failed to load meeting request")
+    }
+
+    pub(crate) async fn insert_request(
+        &self,
+        request_id: [u8; 16],
+        ticket_id: [u8; 16],
+        profile: PalProfile,
+        main_addr: EndpointAddr,
+        created_at: u64,
+        secret: [u8; 32],
+    ) -> Result<InsertRequestResult> {
+        let profile_json = serde_json::to_string(&profile)?;
+        let addr_json = serde_json::to_string(&main_addr)?;
+        Ok(self
+            .db
+            .call(move |connection| -> rusqlite::Result<InsertRequestResult> {
+                let transaction = connection.unchecked_transaction()?;
+                let ticket: Option<(Vec<u8>, i64, i64, i64, i64)> = transaction
+                    .query_row(
+                        "SELECT secret, expires_at, uses_total, uses_consumed, closed
+                         FROM meeting_tickets WHERE ticket_id = ?1",
+                        [hex::encode(ticket_id)],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((stored_secret, expires_at, uses_total, uses_consumed, closed)) = ticket
+                else {
+                    let _ = secret.ct_eq(&[0; 32]);
+                    return Ok(InsertRequestResult::Rejected);
+                };
+                let secret_matches = match <[u8; 32]>::try_from(stored_secret.as_slice()) {
+                    Ok(stored_secret) => bool::from(stored_secret.ct_eq(&secret)),
+                    Err(_) => false,
+                };
+                if !secret_matches {
+                    return Ok(InsertRequestResult::Rejected);
+                }
+                let existing: Option<String> = transaction
+                    .query_row(
+                        "SELECT ticket_id FROM meeting_requests WHERE request_id = ?1",
+                        [hex::encode(request_id)],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(existing_ticket_id) = existing {
+                    transaction.commit()?;
+                    return Ok(if existing_ticket_id == hex::encode(ticket_id) {
+                        InsertRequestResult::Exists
+                    } else {
+                        InsertRequestResult::Rejected
+                    });
+                }
+                let pending_count: i64 = transaction.query_row(
+                    "SELECT count(*) FROM meeting_requests
+                     WHERE ticket_id = ?1 AND state = 'pending'",
+                    [hex::encode(ticket_id)],
+                    |row| row.get(0),
+                )?;
+                let now = to_db_i64(created_at)?;
+                if closed != 0 || expires_at <= now || uses_consumed >= uses_total {
+                    return Ok(InsertRequestResult::Rejected);
+                }
+                if pending_count >= 3 {
+                    return Ok(InsertRequestResult::Capped);
+                }
+
+                transaction.execute(
+                    "INSERT OR IGNORE INTO meeting_requests
+                     (request_id, ticket_id, state, invitee_profile, invitee_main_addr,
+                      created_at, decided_at, acked)
+                     VALUES (?1, ?2, 'pending', ?3, ?4, ?5, NULL, 0)",
+                    params![
+                        hex::encode(request_id),
+                        hex::encode(ticket_id),
+                        profile_json,
+                        addr_json,
+                        now,
+                    ],
+                )?;
+                let inserted = transaction.changes() == 1;
+                transaction.commit()?;
+                Ok(if inserted {
+                    InsertRequestResult::Inserted
+                } else {
+                    InsertRequestResult::Exists
+                })
+            })
+            .await
+            .map_err(|error| anyhow!("failed to store meeting request: {error}"))?)
+    }
+
+    pub(crate) async fn pending_requests(&self) -> Result<Vec<StoredRequest>> {
+        self.db
+            .call(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT r.request_id, r.ticket_id, r.state, r.invitee_profile,
+                            r.invitee_main_addr, r.created_at, t.label
+                     FROM meeting_requests r
+                     JOIN meeting_tickets t ON t.ticket_id = r.ticket_id
+                     WHERE r.state = 'pending' ORDER BY r.created_at, r.request_id",
+                )?;
+                let rows = statement.query_map([], row_to_request)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .context("failed to load pending meeting requests")
+    }
+
+    pub(crate) async fn decide_request(
+        &self,
+        request_id: [u8; 16],
+        accept: bool,
+        decided_at: u64,
+    ) -> Result<DecisionResult> {
+        Ok(self.db
+            .call(move |connection| -> Result<DecisionResult> {
+                let transaction = connection.unchecked_transaction()?;
+                let request_state: Option<String> = transaction
+                    .query_row(
+                        "SELECT state FROM meeting_requests WHERE request_id = ?1",
+                        [hex::encode(request_id)],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(state) = request_state else {
+                    bail!("meeting request does not exist");
+                };
+                if state != "pending" {
+                    transaction.commit()?;
+                    return Ok(DecisionResult::AlreadyDecided);
+                }
+                if accept {
+                    let ticket_id: String = transaction.query_row(
+                        "SELECT ticket_id FROM meeting_requests WHERE request_id = ?1",
+                        [hex::encode(request_id)],
+                        |row| row.get(0),
+                    )?;
+                    let changed = transaction.execute(
+                        "UPDATE meeting_tickets
+                         SET uses_consumed = uses_consumed + 1
+                         WHERE ticket_id = ?1 AND closed = 0 AND uses_consumed < uses_total",
+                        [&ticket_id],
+                    )?;
+                    if changed == 0 {
+                        transaction.execute(
+                            "UPDATE meeting_requests SET state = 'declined', decided_at = ?2
+                             WHERE request_id = ?1 AND state = 'pending'",
+                            params![hex::encode(request_id), to_db_i64(decided_at)?],
+                        )?;
+                        transaction.commit()?;
+                        return Ok(DecisionResult::Unavailable);
+                    }
+                    transaction.execute(
+                        "UPDATE meeting_requests SET state = 'accepted', decided_at = ?2
+                         WHERE request_id = ?1 AND state = 'pending'",
+                        params![hex::encode(request_id), to_db_i64(decided_at)?],
+                    )?;
+                    let exhausted: bool = transaction.query_row(
+                        "SELECT uses_consumed >= uses_total FROM meeting_tickets WHERE ticket_id = ?1",
+                        [&ticket_id],
+                        |row| row.get(0),
+                    )?;
+                    if exhausted {
+                        transaction.execute(
+                            "UPDATE meeting_tickets SET closed = 1 WHERE ticket_id = ?1",
+                            [&ticket_id],
+                        )?;
+                        transaction.execute(
+                            "UPDATE meeting_requests SET state = 'declined', decided_at = ?2
+                             WHERE ticket_id = ?1 AND state = 'pending'",
+                            params![ticket_id, to_db_i64(decided_at)?],
+                        )?;
+                    }
+                    transaction.commit()?;
+                    Ok(DecisionResult::Decided)
+                } else {
+                    transaction.execute(
+                        "UPDATE meeting_requests SET state = 'declined', decided_at = ?2
+                         WHERE request_id = ?1 AND state = 'pending'",
+                        params![hex::encode(request_id), to_db_i64(decided_at)?],
+                    )?;
+                    transaction.commit()?;
+                    Ok(DecisionResult::Decided)
+                }
+            })
+            .await
+            .map_err(|error| anyhow!("failed to decide meeting request: {error}"))?)
+    }
+
+    pub(crate) async fn cancel_ticket(&self, ticket_id: [u8; 16], decided_at: u64) -> Result<()> {
+        self.db
+            .call(move |connection| -> rusqlite::Result<()> {
+                let transaction = connection.unchecked_transaction()?;
+                let now = to_db_i64(decided_at)?;
+                transaction.execute(
+                    "UPDATE meeting_tickets SET closed = 1 WHERE ticket_id = ?1",
+                    [hex::encode(ticket_id)],
+                )?;
+                transaction.execute(
+                    "UPDATE meeting_requests SET state = 'declined', decided_at = ?2
+                     WHERE ticket_id = ?1 AND state = 'pending'",
+                    params![hex::encode(ticket_id), now],
+                )?;
+                transaction.commit()?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| anyhow!("failed to revoke meeting ticket: {error}"))
+    }
+
+    pub(crate) async fn ack_request(&self, request_id: [u8; 16]) -> Result<()> {
+        self.db
+            .call(move |connection| -> rusqlite::Result<()> {
+                connection.execute(
+                    "UPDATE meeting_requests SET acked = 1 WHERE request_id = ?1",
+                    [hex::encode(request_id)],
+                )?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| anyhow!("failed to acknowledge meeting request: {error}"))
+    }
+
+    pub(crate) async fn save_outgoing_invite(&self, invite: OutgoingInvite) -> Result<()> {
+        let profile = serde_json::to_string(&invite.issuer_profile)?;
+        self.db
+            .call(move |connection| -> rusqlite::Result<()> {
+                connection.execute(
+                    "INSERT INTO outgoing_invites
+                     (request_id, ticket, issuer_profile, state, created_at, give_up_at)
+                     VALUES (?1, ?2, ?3, 'awaiting_issuer', ?4, ?5)",
+                    params![
+                        hex::encode(invite.request_id),
+                        invite.ticket,
+                        profile,
+                        to_db_i64(invite.created_at)?,
+                        to_db_i64(invite.give_up_at)?,
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| anyhow!("failed to save outgoing invite: {error}"))
+    }
+
+    pub(crate) async fn outgoing_invites(&self) -> Result<Vec<OutgoingInvite>> {
+        self.db
+            .call(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT request_id, ticket, issuer_profile, created_at, give_up_at
+                     FROM outgoing_invites WHERE state = 'awaiting_issuer'
+                     ORDER BY created_at, request_id",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    let request_id: String = row.get(0)?;
+                    let issuer_profile: String = row.get(2)?;
+                    Ok(OutgoingInvite {
+                        request_id: parse_id_text(&request_id)?,
+                        ticket: row.get(1)?,
+                        issuer_profile: serde_json::from_str(&issuer_profile).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                2,
+                                Type::Text,
+                                Box::new(error),
+                            )
+                        })?,
+                        created_at: from_db_u64(row.get(3)?, 3)?,
+                        give_up_at: from_db_u64(row.get(4)?, 4)?,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .context("failed to load outgoing invites")
+    }
+
+    pub(crate) async fn delete_outgoing_invite(&self, request_id: [u8; 16]) -> Result<()> {
+        self.db
+            .call(move |connection| -> rusqlite::Result<()> {
+                connection.execute(
+                    "DELETE FROM outgoing_invites WHERE request_id = ?1",
+                    [hex::encode(request_id)],
+                )?;
+                Ok(())
+            })
+            .await
+            .context("failed to remove outgoing invite")
+    }
+
+    pub(crate) async fn cleanup(&self, now: u64) -> Result<Vec<[u8; 16]>> {
+        self.db
+            .call(move |connection| -> rusqlite::Result<Vec<[u8; 16]>> {
+                let transaction = connection.unchecked_transaction()?;
+                let now = to_db_i64(now)?;
+                let expired_requests = {
+                    let mut statement = transaction.prepare(
+                        "SELECT request_id FROM meeting_requests
+                         WHERE state = 'pending' AND created_at <= ?1",
+                    )?;
+                    let rows = statement.query_map([now.saturating_sub(24 * 60 * 60)], |row| {
+                        parse_id_text(&row.get::<_, String>(0)?)
+                    })?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                transaction.execute(
+                    "UPDATE meeting_requests SET state = 'declined', decided_at = ?1
+                     WHERE state = 'pending' AND created_at <= ?2",
+                    params![now, now.saturating_sub(24 * 60 * 60)],
+                )?;
+                transaction.execute(
+                    "DELETE FROM meeting_requests WHERE acked = 1
+                     OR (decided_at IS NOT NULL AND decided_at < ?1)",
+                    [now.saturating_sub(48 * 60 * 60)],
+                )?;
+                transaction.commit()?;
+                Ok(expired_requests)
+            })
+            .await
+            .map_err(|error| anyhow!("failed to clean up meeting records: {error}"))
+    }
+
+    pub(crate) async fn should_serve(&self, now: u64) -> Result<bool> {
+        self.db
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT
+                       EXISTS(SELECT 1 FROM meeting_tickets
+                              WHERE closed = 0 AND expires_at > ?1
+                                AND uses_consumed < uses_total)
+                       OR EXISTS(SELECT 1 FROM meeting_requests WHERE state = 'pending')
+                       OR EXISTS(SELECT 1 FROM meeting_requests
+                                 WHERE state != 'pending' AND acked = 0
+                                   AND decided_at >= ?2)",
+                    params![
+                        to_db_i64(now)?,
+                        to_db_i64(now.saturating_sub(24 * 60 * 60))?
+                    ],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .context("failed to inspect meeting lifecycle")
+    }
+}
+
+pub(crate) enum InsertRequestResult {
+    Inserted,
+    Exists,
+    Capped,
+    Rejected,
+}
+
+pub(crate) enum DecisionResult {
+    Decided,
+    AlreadyDecided,
+    Unavailable,
+}
+
+fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<StoredTicket> {
+    let ticket_id: String = row.get(0)?;
+    let secret: Vec<u8> = row.get(1)?;
+    let secret = secret.try_into().map_err(|value: Vec<u8>| {
+        rusqlite::Error::FromSqlConversionFailure(
+            1,
+            Type::Blob,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid meeting secret length: {}", value.len()),
+            )),
+        )
+    })?;
+    let relay_text: String = row.get(8)?;
+    let relay_url = relay_text.parse::<RelayUrl>().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(error))
+    })?;
+    Ok(StoredTicket {
+        ticket_id: parse_id_text(&ticket_id)?,
+        secret,
+        relay_url,
+        label: row.get(2)?,
+        created_at: from_db_u64(row.get(3)?, 3)?,
+        expires_at: from_db_u64(row.get(4)?, 4)?,
+        uses_total: from_db_u64(row.get(5)?, 5)?,
+        uses_consumed: from_db_u64(row.get(6)?, 6)?,
+        closed: row.get(7)?,
+    })
+}
+
+fn row_to_request(row: &Row<'_>) -> rusqlite::Result<StoredRequest> {
+    let request_id: String = row.get(0)?;
+    let ticket_id: String = row.get(1)?;
+    let profile: String = row.get(3)?;
+    let addr: String = row.get(4)?;
+    Ok(StoredRequest {
+        request_id: parse_id_text(&request_id)?,
+        ticket_id: parse_id_text(&ticket_id)?,
+        state: row.get(2)?,
+        invitee_profile: serde_json::from_str(&profile).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(error))
+        })?,
+        invitee_main_addr: serde_json::from_str(&addr).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(error))
+        })?,
+        created_at: from_db_u64(row.get(5)?, 5)?,
+        ticket_label: row.get(6)?,
+    })
+}
+
+fn parse_id_text(value: &str) -> rusqlite::Result<[u8; 16]> {
+    let mut id = [0; 16];
+    hex::decode_to_slice(value, &mut id).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+    })?;
+    Ok(id)
+}
+
+fn from_db_u64(value: i64, column: usize) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            Type::Integer,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        )
+    })
+}
+
+fn to_db_i64(value: u64) -> rusqlite::Result<i64> {
+    i64::try_from(value).map_err(|error| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            error,
+        )))
+    })
 }
 
 fn write_message(transaction: &Transaction<'_>, message: &ChatMessage) -> rusqlite::Result<()> {
@@ -524,6 +1225,294 @@ mod tests {
         drop(store);
 
         assert!(MessageStore::open(root.clone(), wrong_key).await.is_err());
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    fn test_profile(name: &str) -> PalProfile {
+        PalProfile {
+            display_name: name.to_owned(),
+            about_me: String::new(),
+            created_at: 1,
+        }
+    }
+
+    fn test_relay() -> RelayUrl {
+        "https://relay.example".parse().unwrap()
+    }
+
+    async fn test_meeting_store() -> (
+        PathBuf,
+        crate::crypto::StorageKey,
+        std::sync::Arc<MessageStore>,
+        MeetingStore,
+    ) {
+        let root = test_directory();
+        let key = derive_storage_key(&SecretKey::generate()).unwrap();
+        let messages = MessageStore::open(root.clone(), key.clone()).await.unwrap();
+        let meeting = messages.meeting_store();
+        (root, key, messages, meeting)
+    }
+
+    #[tokio::test]
+    async fn meeting_retries_are_idempotent_and_use_count_is_atomic() {
+        let (root, _key, messages, store) = test_meeting_store().await;
+        store
+            .create_ticket(StoredTicket {
+                ticket_id: [1; 16],
+                secret: [2; 32],
+                relay_url: test_relay(),
+                label: "friends".to_owned(),
+                created_at: 1,
+                expires_at: 1_000,
+                uses_total: 1,
+                uses_consumed: 0,
+                closed: false,
+            })
+            .await
+            .unwrap();
+        let addr = EndpointAddr::new(SecretKey::generate().public());
+        for id in [[3; 16], [4; 16]] {
+            assert!(matches!(
+                store
+                    .insert_request(
+                        id,
+                        [1; 16],
+                        test_profile("Invitee"),
+                        addr.clone(),
+                        100,
+                        [2; 32]
+                    )
+                    .await
+                    .unwrap(),
+                InsertRequestResult::Inserted
+            ));
+        }
+        assert!(matches!(
+            store
+                .insert_request(
+                    [3; 16],
+                    [1; 16],
+                    test_profile("Retry"),
+                    addr.clone(),
+                    2_000,
+                    [2; 32]
+                )
+                .await
+                .unwrap(),
+            InsertRequestResult::Exists
+        ));
+
+        let (first, second) = tokio::join!(
+            store.decide_request([3; 16], true, 200),
+            store.decide_request([4; 16], true, 200)
+        );
+        first.unwrap();
+        second.unwrap();
+        let ticket = store.get_ticket([1; 16]).await.unwrap().unwrap();
+        assert_eq!(ticket.uses_consumed, 1);
+        assert!(ticket.closed);
+        let first = store.get_request([3; 16]).await.unwrap().unwrap();
+        let second = store.get_request([4; 16]).await.unwrap().unwrap();
+        assert_ne!(first.state, second.state);
+
+        drop(store);
+        messages.db.clone().close().await.unwrap();
+        drop(messages);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn meeting_pending_cap_and_lifecycle_cleanup_are_enforced() {
+        let (root, _key, messages, store) = test_meeting_store().await;
+        store
+            .create_ticket(StoredTicket {
+                ticket_id: [11; 16],
+                secret: [12; 32],
+                relay_url: test_relay(),
+                label: "group".to_owned(),
+                created_at: 1,
+                expires_at: 100_000,
+                uses_total: 10,
+                uses_consumed: 0,
+                closed: false,
+            })
+            .await
+            .unwrap();
+        let addr = EndpointAddr::new(SecretKey::generate().public());
+        for byte in 1..=3 {
+            assert!(matches!(
+                store
+                    .insert_request(
+                        [byte; 16],
+                        [11; 16],
+                        test_profile("Invitee"),
+                        addr.clone(),
+                        10,
+                        [12; 32],
+                    )
+                    .await
+                    .unwrap(),
+                InsertRequestResult::Inserted
+            ));
+        }
+        assert!(matches!(
+            store
+                .insert_request(
+                    [4; 16],
+                    [11; 16],
+                    test_profile("Invitee"),
+                    addr,
+                    10,
+                    [12; 32],
+                )
+                .await
+                .unwrap(),
+            InsertRequestResult::Capped
+        ));
+        let decided_at = 10 + 24 * 60 * 60;
+        store.cleanup(decided_at).await.unwrap();
+        assert!(store.pending_requests().await.unwrap().is_empty());
+        assert!(store.should_serve(decided_at).await.unwrap());
+        let expired_at = decided_at + 48 * 60 * 60 + 1;
+        store.cleanup(expired_at).await.unwrap();
+        assert!(!store.should_serve(expired_at).await.unwrap());
+
+        drop(store);
+        messages.db.clone().close().await.unwrap();
+        drop(messages);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inactive_tickets_are_kept_until_their_requests_are_cleaned_up() {
+        let store = MeetingStore::open_in_memory().await.unwrap();
+        for ticket_id in [[31; 16], [32; 16]] {
+            store
+                .create_ticket(StoredTicket {
+                    ticket_id,
+                    secret: [33; 32],
+                    relay_url: test_relay(),
+                    label: "expired".to_owned(),
+                    created_at: 1,
+                    expires_at: 100,
+                    uses_total: 1,
+                    uses_consumed: 0,
+                    closed: false,
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .insert_request(
+                [34; 16],
+                [32; 16],
+                test_profile("Invitee"),
+                EndpointAddr::new(SecretKey::generate().public()),
+                10,
+                [33; 32],
+            )
+            .await
+            .unwrap();
+
+        let first_purge = store.remove_inactive_tickets(101).await.unwrap();
+        assert_eq!(first_purge.len(), 1);
+        assert_eq!(first_purge[0].ticket_id, [31; 16]);
+        assert!(store.get_ticket([31; 16]).await.unwrap().is_none());
+        assert!(store.get_ticket([32; 16]).await.unwrap().is_some());
+
+        let decided_at = 10 + 24 * 60 * 60;
+        store.cleanup(decided_at).await.unwrap();
+        store.cleanup(decided_at + 48 * 60 * 60 + 1).await.unwrap();
+        let second_purge = store
+            .remove_inactive_tickets(decided_at + 48 * 60 * 60 + 1)
+            .await
+            .unwrap();
+        assert_eq!(second_purge.len(), 1);
+        assert_eq!(second_purge[0].ticket_id, [32; 16]);
+        assert!(store.get_ticket([32; 16]).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn exhausted_tickets_are_removed_after_their_requests_are_cleaned_up() {
+        let store = MeetingStore::open_in_memory().await.unwrap();
+        store
+            .create_ticket(StoredTicket {
+                ticket_id: [36; 16],
+                secret: [37; 32],
+                relay_url: test_relay(),
+                label: "used up".to_owned(),
+                created_at: 1,
+                expires_at: 1_000_000,
+                uses_total: 1,
+                uses_consumed: 0,
+                closed: false,
+            })
+            .await
+            .unwrap();
+        store
+            .insert_request(
+                [38; 16],
+                [36; 16],
+                test_profile("Invitee"),
+                EndpointAddr::new(SecretKey::generate().public()),
+                10,
+                [37; 32],
+            )
+            .await
+            .unwrap();
+        store.decide_request([38; 16], true, 20).await.unwrap();
+        store.ack_request([38; 16]).await.unwrap();
+        store.cleanup(20).await.unwrap();
+
+        let removed = store.remove_inactive_tickets(20).await.unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].ticket_id, [36; 16]);
+        assert!(removed[0].closed);
+        assert_eq!(removed[0].uses_consumed, 1);
+        assert!(store.get_ticket([36; 16]).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn outgoing_invites_and_ticket_secrets_survive_reopen() {
+        let (root, key, messages, store) = test_meeting_store().await;
+        store
+            .create_ticket(StoredTicket {
+                ticket_id: [21; 16],
+                secret: [22; 32],
+                relay_url: test_relay(),
+                label: "reopen".to_owned(),
+                created_at: 1,
+                expires_at: 5_000,
+                uses_total: 1,
+                uses_consumed: 0,
+                closed: false,
+            })
+            .await
+            .unwrap();
+        let invite = OutgoingInvite {
+            request_id: [23; 16],
+            ticket: "pal2pal://invite/example".to_owned(),
+            issuer_profile: test_profile("Issuer"),
+            created_at: 2,
+            give_up_at: 3_000,
+        };
+        store.save_outgoing_invite(invite.clone()).await.unwrap();
+        drop(store);
+        messages.db.clone().close().await.unwrap();
+        drop(messages);
+
+        let reopened = MessageStore::open(root.clone(), key).await.unwrap();
+        let meeting = reopened.meeting_store();
+        assert_eq!(
+            meeting.get_ticket([21; 16]).await.unwrap().unwrap().secret,
+            [22; 32]
+        );
+        let saved = meeting.outgoing_invites().await.unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].request_id, invite.request_id);
+        drop(meeting);
+        reopened.db.clone().close().await.unwrap();
+        drop(reopened);
         fs::remove_dir_all(root).await.unwrap();
     }
 }

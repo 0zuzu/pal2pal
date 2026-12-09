@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use iroh::{
-    Endpoint,
+    Endpoint, EndpointId,
     endpoint::presets,
     protocol::{AcceptError, ProtocolHandler, Router},
 };
@@ -23,6 +23,8 @@ use crate::{
     config::{ConfigStore, LoadStatus},
     crypto,
     identity::{self, Identity},
+    instance::InstanceGuard,
+    meeting::MeetingService,
     monitor::Monitor,
     pals::{PalProfile, Pals},
     storage::{MessageStore, default_storage_dir},
@@ -64,6 +66,7 @@ impl ProtocolHandler for PingProtocol {
 }
 
 pub struct Core {
+    _instance: InstanceGuard,
     pub identity: Identity,
     pub endpoint: Endpoint,
     pub local_profile: PalProfile,
@@ -72,6 +75,7 @@ pub struct Core {
     pub monitor: Monitor,
     pub config: Arc<ConfigStore>,
     pub chat: Arc<ChatService>,
+    pub meeting: MeetingService,
     pub transfers: Arc<TransferService>,
     router: Router,
     mdns_task: JoinHandle<()>,
@@ -86,6 +90,7 @@ impl Core {
     }
 
     pub async fn start_with_monitor(display_name: Option<&str>, monitor: Monitor) -> Result<Self> {
+        let instance = InstanceGuard::acquire()?;
         let identity = match identity::load_identity()? {
             Some(identity) => identity,
             None => {
@@ -103,6 +108,7 @@ impl Core {
         )
         .await?;
         let pending_chat_peers = message_store.pending_peers().await?;
+        let meeting_store = message_store.meeting_store();
         let (config, config_status) = ConfigStore::load(app_data_dir.join(CONFIG_FILE_NAME));
         let config = Arc::new(config);
         match config_status {
@@ -265,6 +271,7 @@ impl Core {
             &store_dir,
             settings.files.download_dir.as_deref(),
             settings.files.auto_reinstate_offers,
+            settings.files.auto_resume_downloads,
         )
         .await
         {
@@ -289,8 +296,21 @@ impl Core {
             .accept(bench::ALPN, bench::BenchProtocol)
             .spawn();
         chat.resume_pending(pending_chat_peers).await;
+        let meeting = MeetingService::start(
+            meeting_store,
+            local_endpoint_id,
+            identity.secret_key.clone(),
+            endpoint.clone(),
+            local_profile.clone(),
+            pals.clone(),
+            address_cache.clone(),
+            transfers.clone(),
+            monitor.clone(),
+        )
+        .await?;
 
         Ok(Self {
+            _instance: instance,
             identity,
             endpoint,
             local_profile,
@@ -299,6 +319,7 @@ impl Core {
             monitor,
             config,
             chat,
+            meeting,
             transfers,
             router,
             mdns_task,
@@ -310,16 +331,37 @@ impl Core {
         self.monitor.subscribe()
     }
 
-    pub async fn shutdown(self) -> Result<()> {
+    pub async fn remove_pal(&self, remote: EndpointId) -> Result<bool> {
+        let removed = self.pals.write().await.remove(&remote)?;
+        self.chat.remove_peer(remote);
+        self.transfers.remove_peer(remote);
+        if removed {
+            self.address_cache.write().await.remove(&remote);
+            self.address_cache
+                .read()
+                .await
+                .persist()
+                .await
+                .context("Pal was removed but its cached addresses could not be cleared")?;
+            self.monitor.log(format!("removed Pal remote={remote}"));
+        }
+        Ok(removed)
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
         self.monitor.stop();
         self.mdns_task.abort();
         self.maintenance_task.abort();
+        let meeting_shutdown = self.meeting.shutdown().await;
         self.chat.shutdown();
         self.transfers.shutdown();
         self.endpoint.close().await;
-        self.router
+        let router_shutdown = self
+            .router
             .shutdown()
             .await
-            .context("shutting down protocol router")
+            .context("shutting down protocol router");
+        meeting_shutdown?;
+        router_shutdown
     }
 }

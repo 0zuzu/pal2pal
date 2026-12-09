@@ -21,8 +21,8 @@
 //!   the same disk, otherwise in a hidden `.pal2pal-<id>` folder next to the destination
 //!   (a rename can't cross disks, and a copy would be slow and need twice the space).
 //!   The temporary folder is deleted when the download completes. Interrupted downloads
-//!   resume automatically, because the temporary store keeps every verified chunk: run
-//!   `get` again with the same ticket and destination folder.
+//!   retry with backoff and keep verified chunks; unfinished transfers are persisted and
+//!   resume on startup by default, or when their sender is added again.
 //! * **No duplicates**: the same file (same hash) can't be offered twice, and can't be
 //!   downloaded twice at the same time.
 //! * **Relay limit**: public relays are shared infrastructure, so a file bigger than
@@ -98,6 +98,9 @@ const BLOB_STORE_DIR_ENV: &str = "PAL2PAL_BLOB_STORE_DIR";
 const DOWNLOAD_DIR_ENV: &str = "PAL2PAL_DOWNLOAD_DIR";
 const OFFER_MANIFEST_FILE_NAME: &str = "offers.json";
 const OFFER_MANIFEST_VERSION: u32 = 1;
+const DOWNLOAD_MANIFEST_FILE_NAME: &str = "downloads.json";
+const DOWNLOAD_MANIFEST_VERSION: u32 = 1;
+const DOWNLOAD_RETRY_BACKOFF_SECS: [u64; 6] = [2, 5, 15, 30, 60, 300];
 
 /// Largest file allowed over a relay. Public relays are shared infrastructure, so bigger
 /// files must go over a direct connection.
@@ -129,6 +132,61 @@ struct PersistedOffer {
 struct OfferManifest {
     version: u32,
     offers: Vec<PersistedOffer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PersistedDownload {
+    ticket: OfferTicket,
+    dest: PathBuf,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct DownloadManifest {
+    version: u32,
+    downloads: Vec<PersistedDownload>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct DownloadKey {
+    from: EndpointId,
+    offer_id: OfferId,
+}
+
+impl From<&PersistedDownload> for DownloadKey {
+    fn from(download: &PersistedDownload) -> Self {
+        Self {
+            from: download.ticket.from,
+            offer_id: download.ticket.offer.id,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum DownloadFailure {
+    Retryable(anyhow::Error),
+    Permanent(anyhow::Error),
+}
+
+impl DownloadFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Retryable(error) | Self::Permanent(error) => error,
+        }
+    }
+}
+
+impl From<anyhow::Error> for DownloadFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Permanent(error)
+    }
+}
+
+impl std::fmt::Display for DownloadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(error) | Self::Permanent(error) => write!(formatter, "{error:#}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -192,6 +250,8 @@ pub struct TransferService {
     offers: OfferRegistry,
     offer_manifest_path: PathBuf,
     offer_state_lock: AsyncMutex<()>,
+    download_manifest_path: PathBuf,
+    pending_downloads: AsyncMutex<HashMap<DownloadKey, PersistedDownload>>,
     /// Every download since the app started, by transfer id.
     downloads: Mutex<BTreeMap<u64, DownloadInfo>>,
     next_transfer_id: AtomicU64,
@@ -242,6 +302,57 @@ async fn write_offer_manifest(path: &Path, offers: &[PersistedOffer]) -> Result<
     tokio::fs::rename(&temp_path, path)
         .await
         .with_context(|| format!("cannot replace offer manifest {}", path.display()))?;
+    Ok(())
+}
+
+async fn read_download_manifest(path: &Path) -> Result<Vec<PersistedDownload>> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("cannot read download manifest {}", path.display()));
+        }
+    };
+    let manifest: DownloadManifest =
+        serde_json::from_slice(&bytes).context("download manifest is invalid")?;
+    ensure!(
+        manifest.version == DOWNLOAD_MANIFEST_VERSION,
+        "unsupported download manifest version {}",
+        manifest.version
+    );
+    Ok(manifest.downloads)
+}
+
+async fn write_download_manifest(path: &Path, downloads: &[PersistedDownload]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("download manifest path has no parent"))?;
+    tokio::fs::create_dir_all(parent).await.with_context(|| {
+        format!(
+            "cannot create download manifest folder {}",
+            parent.display()
+        )
+    })?;
+    let contents = serde_json::to_vec_pretty(&DownloadManifest {
+        version: DOWNLOAD_MANIFEST_VERSION,
+        downloads: downloads.to_vec(),
+    })
+    .context("cannot serialize download manifest")?;
+    let temp_path = path.with_extension("json.tmp");
+    let mut file = tokio::fs::File::create(&temp_path)
+        .await
+        .with_context(|| format!("cannot create {}", temp_path.display()))?;
+    file.write_all(&contents)
+        .await
+        .with_context(|| format!("cannot write {}", temp_path.display()))?;
+    file.sync_all()
+        .await
+        .with_context(|| format!("cannot flush {}", temp_path.display()))?;
+    drop(file);
+    tokio::fs::rename(&temp_path, path)
+        .await
+        .with_context(|| format!("cannot replace download manifest {}", path.display()))?;
     Ok(())
 }
 
@@ -304,6 +415,7 @@ impl TransferService {
             store_dir,
             None,
             true,
+            true,
         )
         .await
     }
@@ -316,6 +428,7 @@ impl TransferService {
         store_dir: &Path,
         configured_download_dir: Option<&Path>,
         auto_reinstate_offers: bool,
+        auto_resume_downloads: bool,
     ) -> Result<Arc<Self>> {
         tokio::fs::create_dir_all(store_dir)
             .await
@@ -336,6 +449,12 @@ impl TransferService {
         } else {
             Vec::new()
         };
+        let download_manifest_path = store_dir.join(DOWNLOAD_MANIFEST_FILE_NAME);
+        let pending_downloads = read_download_manifest(&download_manifest_path)
+            .await?
+            .into_iter()
+            .map(|download| (DownloadKey::from(&download), download))
+            .collect();
 
         // Clear stale tags before restoring the offers that are still valid.
         store.tags().delete_prefix("offer/").await?;
@@ -399,9 +518,10 @@ impl TransferService {
             inner: blobs,
             connections,
             monitor: monitor.clone(),
+            pals: pals.clone(),
         };
 
-        Ok(Arc::new(Self {
+        let service = Arc::new(Self {
             endpoint,
             pals,
             address_cache,
@@ -413,9 +533,15 @@ impl TransferService {
             offers,
             offer_manifest_path,
             offer_state_lock: AsyncMutex::new(()),
+            download_manifest_path,
+            pending_downloads: AsyncMutex::new(pending_downloads),
             downloads: Mutex::new(BTreeMap::new()),
             next_transfer_id: AtomicU64::new(1),
-        }))
+        });
+        if auto_resume_downloads {
+            service.resume_saved_downloads(None).await;
+        }
+        Ok(service)
     }
 
     /// The handler to register on the Router under `iroh_blobs::ALPN`.
@@ -439,6 +565,29 @@ impl TransferService {
             if download.state.is_active() {
                 download.state = DownloadState::Failed("stopped".to_owned());
             }
+        }
+    }
+
+    pub fn remove_peer(&self, remote: EndpointId) {
+        for download in lock(&self.downloads)
+            .values_mut()
+            .filter(|download| download.from == remote && download.state.is_active())
+        {
+            if let Some(abort) = download.abort.take() {
+                abort.abort();
+            }
+            download.state =
+                DownloadState::Failed("the sender is no longer an authorized Pal".to_owned());
+            download.speed_bytes_per_sec = 0;
+        }
+
+        let connections = lock(&self.protocol.connections)
+            .values()
+            .filter(|connection| connection.remote_id() == remote)
+            .cloned()
+            .collect::<Vec<_>>();
+        for connection in connections {
+            connection.close(403u32.into(), b"Pal authorization was removed");
         }
     }
 
@@ -578,6 +727,68 @@ impl TransferService {
         write_offer_manifest(&self.offer_manifest_path, &persisted).await
     }
 
+    async fn persist_pending_download(&self, download: PersistedDownload) -> Result<()> {
+        let key = DownloadKey::from(&download);
+        let mut pending = self.pending_downloads.lock().await;
+        let previous = pending.insert(key, download);
+        let snapshot = pending.values().cloned().collect::<Vec<_>>();
+        if let Err(error) = write_download_manifest(&self.download_manifest_path, &snapshot).await {
+            if let Some(previous) = previous {
+                pending.insert(key, previous);
+            } else {
+                pending.remove(&key);
+            }
+            return Err(error).context("could not persist pending download");
+        }
+        Ok(())
+    }
+
+    async fn forget_pending_download(&self, key: DownloadKey) -> Result<()> {
+        let mut pending = self.pending_downloads.lock().await;
+        let Some(removed) = pending.remove(&key) else {
+            return Ok(());
+        };
+        let snapshot = pending.values().cloned().collect::<Vec<_>>();
+        if let Err(error) = write_download_manifest(&self.download_manifest_path, &snapshot).await {
+            pending.insert(key, removed);
+            return Err(error).context("could not remove completed download from manifest");
+        }
+        Ok(())
+    }
+
+    async fn resume_saved_downloads(self: &Arc<Self>, remote: Option<EndpointId>) {
+        let saved = self
+            .pending_downloads
+            .lock()
+            .await
+            .values()
+            .filter(|download| remote.is_none_or(|remote| download.ticket.from == remote))
+            .cloned()
+            .collect::<Vec<_>>();
+        for download in saved {
+            if !self.pals.read().await.contains(&download.ticket.from) {
+                continue;
+            }
+            match self
+                .get(download.ticket.clone(), Some(&download.dest))
+                .await
+            {
+                Ok(id) => self.monitor.log(format!(
+                    "resuming file transfer #{id} from {}",
+                    download.ticket.from
+                )),
+                Err(error) => self.monitor.log(format!(
+                    "could not resume file transfer from {}: {error:#}",
+                    download.ticket.from
+                )),
+            }
+        }
+    }
+
+    pub async fn resume_downloads_from(self: &Arc<Self>, remote: EndpointId) {
+        self.resume_saved_downloads(Some(remote)).await;
+    }
+
     /// Stops sharing an offer. `id_prefix` is the start of its hex id (as printed by `offers`).
     /// New requests are refused right away. A transfer that is already running is not
     /// interrupted yet; that comes with the chat integration.
@@ -661,6 +872,18 @@ impl TransferService {
             );
         }
 
+        let persisted = PersistedDownload {
+            ticket: OfferTicket {
+                from,
+                offer: offer.clone(),
+            },
+            dest: dest.clone(),
+        };
+        if let Err(error) = self.persist_pending_download(persisted).await {
+            lock(&self.downloads).remove(&id);
+            return Err(error);
+        }
+
         let service = self.clone();
         let task = tokio::spawn(async move { service.run_download(id).await });
         if let Some(download) = lock(&self.downloads).get_mut(&id) {
@@ -679,7 +902,36 @@ impl TransferService {
         let Some(info) = lock(&self.downloads).get(&id).cloned() else {
             return;
         };
-        let result = self.download(&info).await;
+        let mut backoff_index = 0usize;
+        let result = loop {
+            if !lock(&self.downloads)
+                .get(&id)
+                .is_some_and(|download| download.state.is_active())
+            {
+                return;
+            }
+            match self.download(&info).await {
+                Ok(path) => break Ok(path),
+                Err(DownloadFailure::Permanent(error)) => break Err(error),
+                Err(DownloadFailure::Retryable(error)) => {
+                    if !self.pals.read().await.contains(&info.from) {
+                        break Err(error.context("the sender is no longer an authorized Pal"));
+                    }
+                    self.monitor
+                        .log(format!("transfer #{id} interrupted; retrying: {error:#}"));
+                    self.update_download(id, |download| {
+                        if download.state.is_active() {
+                            download.state = DownloadState::Starting;
+                            download.speed_bytes_per_sec = 0;
+                        }
+                    });
+                    let seconds = DOWNLOAD_RETRY_BACKOFF_SECS
+                        [backoff_index.min(DOWNLOAD_RETRY_BACKOFF_SECS.len() - 1)];
+                    backoff_index = backoff_index.saturating_add(1);
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                }
+            }
+        };
 
         let (state, line) = match result {
             Ok(saved_to) => (
@@ -697,19 +949,38 @@ impl TransferService {
                 ),
             ),
         };
+        let completed = state == DownloadState::Completed;
+        let mut recorded = false;
         self.update_download(id, |download| {
+            if !download.state.is_active() {
+                return;
+            }
             if state == DownloadState::Completed {
                 download.done = download.offer.size;
             }
-            download.state = state;
+            download.state = state.clone();
+            recorded = true;
         });
-        self.monitor.log(format!("transfer {line}"));
-        println!("\n{line}");
+        if recorded {
+            self.monitor.log(format!("transfer {line}"));
+            println!("\n{line}");
+            if completed {
+                let key = DownloadKey {
+                    from: info.from,
+                    offer_id: info.offer.id,
+                };
+                if let Err(error) = self.forget_pending_download(key).await {
+                    self.monitor.log(format!(
+                        "completed transfer #{id} remains in the resume manifest: {error:#}"
+                    ));
+                }
+            }
+        }
     }
 
     /// Downloads the file next to its destination, then moves it into place.
     /// Returns the path the file was finally saved to.
-    async fn download(&self, info: &DownloadInfo) -> Result<PathBuf> {
+    async fn download(&self, info: &DownloadInfo) -> std::result::Result<PathBuf, DownloadFailure> {
         let content = HashAndFormat {
             hash: info.offer.hash,
             format: BlobFormat::Raw,
@@ -746,10 +1017,12 @@ impl TransferService {
         ) {
             (Ok(path), Ok(())) => Ok(path),
             (Err(error), Ok(())) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
-            (Err(error), Err(close_error)) => Err(error.context(format!(
-                "also failed to close the temporary download store: {close_error:#}"
-            ))),
+            (Ok(_), Err(error)) => Err(DownloadFailure::Permanent(error)),
+            (Err(error), Err(close_error)) => {
+                Err(DownloadFailure::Permanent(error.into_error().context(
+                    format!("also failed to close the temporary download store: {close_error:#}"),
+                )))
+            }
         };
         if result.is_ok() {
             if let Err(error) = tokio::fs::remove_dir_all(&partial_dir).await {
@@ -768,9 +1041,13 @@ impl TransferService {
         partial: &FsStore,
         info: &DownloadInfo,
         content: HashAndFormat,
-    ) -> Result<PathBuf> {
+    ) -> std::result::Result<PathBuf, DownloadFailure> {
         // What do we already have from an earlier attempt? Only the rest gets requested.
-        let local = partial.remote().local(content).await?;
+        let local = partial
+            .remote()
+            .local(content)
+            .await
+            .map_err(|error| DownloadFailure::Permanent(anyhow!("{error:#}")))?;
         let already = local.local_bytes();
         self.monitor.log(format!(
             "transfer #{} start hash={} already_have={already}",
@@ -782,7 +1059,10 @@ impl TransferService {
         });
 
         if !local.is_complete() {
-            let connection = self.dial(info.from).await?;
+            let connection = self
+                .dial(info.from)
+                .await
+                .map_err(DownloadFailure::Retryable)?;
 
             // Big files must not go over a relay. iroh often starts on a relay and switches
             // to a direct path a moment later, so give it time before deciding.
@@ -791,7 +1071,7 @@ impl TransferService {
                 let reason = relay_limit_reason(&info.offer.name, info.offer.size);
                 // Closing with a reason is how the sender finds out why we hung up.
                 close_with_reason(&connection, CLOSE_RELAY_LIMIT, &reason);
-                bail!("not downloading: {reason}");
+                return Err(anyhow!("not downloading: {reason}").into());
             }
             let started = tokio::time::Instant::now();
             let path = path_snapshot(&connection);
@@ -847,10 +1127,12 @@ impl TransferService {
                             // If the sender hung up on purpose it said why: show that
                             // instead of a generic error.
                             return Err(match peer_refusal(&connection).await {
-                                Some(reason) => {
-                                    anyhow!("the sender stopped the transfer: {reason}")
-                                }
-                                None => anyhow::Error::new(error).context("download interrupted"),
+                                Some(reason) => DownloadFailure::Permanent(anyhow!(
+                                    "the sender stopped the transfer: {reason}"
+                                )),
+                                None => DownloadFailure::Retryable(
+                                    anyhow::Error::new(error).context("download interrupted"),
+                                ),
                             });
                         }
                     }
@@ -858,7 +1140,7 @@ impl TransferService {
                 if finished {
                     Ok(())
                 } else {
-                    Err(anyhow!("download ended early"))
+                    Err(DownloadFailure::Retryable(anyhow!("download ended early")))
                 }
             };
             if big {
@@ -869,7 +1151,7 @@ impl TransferService {
                     _ = relay_trip(&connection, DIRECT_PATH_GRACE) => {
                         let reason = relay_limit_reason(&info.offer.name, info.offer.size);
                         close_with_reason(&connection, CLOSE_RELAY_LIMIT, &reason);
-                        bail!("transfer stopped: {reason}");
+                        return Err(anyhow!("transfer stopped: {reason}").into());
                     }
                 }
             } else {
@@ -910,7 +1192,9 @@ impl TransferService {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(error).with_context(|| format!("cannot remove {}", part.display()));
+                return Err(DownloadFailure::Permanent(
+                    anyhow::Error::new(error).context(format!("cannot remove {}", part.display())),
+                ));
             }
         }
         partial
@@ -1215,12 +1499,23 @@ pub struct TransferProtocol {
     inner: BlobsProtocol,
     connections: Connections,
     monitor: Monitor,
+    pals: Arc<RwLock<Pals>>,
 }
 
 impl ProtocolHandler for TransferProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let id = connection.stable_id() as u64;
+        let remote = connection.remote_id();
+        if !self.pals.read().await.contains(&remote) {
+            connection.close(403u32.into(), b"endpoint is not an authorized Pal");
+            return Ok(());
+        }
         lock(&self.connections).insert(id, connection.clone());
+        if !self.pals.read().await.contains(&remote) {
+            lock(&self.connections).remove(&id);
+            connection.close(403u32.into(), b"endpoint is not an authorized Pal");
+            return Ok(());
+        }
         let result = self.inner.accept(connection.clone()).await;
         lock(&self.connections).remove(&id);
 
@@ -1632,6 +1927,120 @@ mod tests {
 
         write_offer_manifest(&path, &[]).await.unwrap();
         assert!(read_offer_manifest(&path).await.unwrap().is_empty());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_manifest_persists_the_ticket_and_destination() {
+        let root = std::env::temp_dir().join(format!(
+            "pal2pal-download-manifest-test-{}",
+            hex::encode(new_offer_id())
+        ));
+        let path = root.join(DOWNLOAD_MANIFEST_FILE_NAME);
+        let ticket = OfferTicket {
+            from: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
+            offer: Offer {
+                id: [8; 16],
+                hash: Hash::new(b"unfinished download"),
+                size: 19,
+                name: "unfinished.txt".to_owned(),
+            },
+        };
+        let saved = PersistedDownload {
+            ticket: ticket.clone(),
+            dest: root.join("downloads").join("unfinished.txt"),
+        };
+
+        write_download_manifest(&path, std::slice::from_ref(&saved))
+            .await
+            .unwrap();
+        let loaded = read_download_manifest(&path).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].ticket.from, ticket.from);
+        assert_eq!(loaded[0].ticket.offer.id, ticket.offer.id);
+        assert_eq!(loaded[0].ticket.offer.hash, ticket.offer.hash);
+        assert_eq!(loaded[0].dest, saved.dest);
+
+        write_download_manifest(&path, &[]).await.unwrap();
+        assert!(read_download_manifest(&path).await.unwrap().is_empty());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_resumes_saved_downloads_for_authorized_pals() {
+        let root = std::env::temp_dir().join(format!(
+            "pal2pal-download-resume-test-{}",
+            hex::encode(new_offer_id())
+        ));
+        let store_dir = root.join("blobs");
+        let download_dir = root.join("downloads");
+        tokio::fs::create_dir_all(&store_dir).await.unwrap();
+
+        let remote = iroh::SecretKey::generate().public();
+        let mut stored_pals = Pals::open(root.join("pals.json")).unwrap();
+        let sender = crate::pals::Pal {
+            endpoint_id: remote,
+            profile: crate::pals::PalProfile {
+                display_name: "Sender".to_owned(),
+                about_me: String::new(),
+                created_at: 0,
+            },
+        };
+        stored_pals.add(sender.clone()).unwrap();
+        let pals = Arc::new(RwLock::new(stored_pals));
+        let address_cache = Arc::new(RwLock::new(
+            PeerAddressCache::open(root.join("addresses.json")).unwrap(),
+        ));
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
+            .secret_key(iroh::SecretKey::generate())
+            .bind()
+            .await
+            .unwrap();
+        let saved = PersistedDownload {
+            ticket: OfferTicket {
+                from: remote,
+                offer: Offer {
+                    id: [9; 16],
+                    hash: Hash::new(b"resume on startup"),
+                    size: 16,
+                    name: "resume.txt".to_owned(),
+                },
+            },
+            dest: download_dir.join("resume.txt"),
+        };
+        write_download_manifest(
+            &store_dir.join(DOWNLOAD_MANIFEST_FILE_NAME),
+            std::slice::from_ref(&saved),
+        )
+        .await
+        .unwrap();
+
+        let service = TransferService::start_with_download_dir(
+            endpoint.clone(),
+            pals.clone(),
+            address_cache,
+            Monitor::default(),
+            &store_dir,
+            Some(&download_dir),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(service.downloads().len(), 1);
+        pals.write().await.remove(&remote).unwrap();
+        service.remove_peer(remote);
+        pals.write().await.add(sender).unwrap();
+        service.resume_downloads_from(remote).await;
+        let downloads = service.downloads();
+        assert_eq!(downloads.len(), 2);
+        assert!(!downloads[0].state.is_active());
+        assert!(downloads[1].state.is_active());
+
+        service.shutdown();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        endpoint.close().await;
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 

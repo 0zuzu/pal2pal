@@ -52,19 +52,37 @@
       <section id="panel-invite" class="panel" role="tabpanel" aria-labelledby="tab-invite">
         <h2>Invite tickets</h2>
         <form id="create-ticket-form" class="row">
+          <label for="ticket-label">Label</label>
+          <input id="ticket-label" value="Friend" maxlength="64" required />
           <label for="ticket-uses">Uses</label>
           <input id="ticket-uses" type="number" min="1" value="1" required />
-          <button type="submit">Create / replace ticket</button>
+          <label for="ticket-ttl">Lifetime (hours)</label>
+          <input id="ticket-ttl" type="number" min="1" value="72" required />
+          <button type="submit">Create ticket</button>
         </form>
-        <label class="field" for="created-ticket">Share this ticket with a Pal
-          <textarea id="created-ticket" rows="3" readonly></textarea>
-        </label>
-        <form id="join-ticket-form">
-          <label class="field" for="join-ticket">Join using a ticket
-            <textarea id="join-ticket" rows="3" required></textarea>
+        <div class="row">
+          <h3>My tickets</h3>
+          <button id="refresh-tickets" type="button">Refresh</button>
+        </div>
+        <div id="ticket-list" aria-live="polite"></div>
+        <h2>Join an invite</h2>
+        <form id="open-invite-form">
+          <label class="field" for="invite-link">Invite link
+            <textarea id="invite-link" rows="3" required></textarea>
           </label>
-          <button type="submit">Join invite</button>
+          <button type="submit">View invite</button>
         </form>
+        <article id="invite-preview" class="transfer-card" hidden>
+          <h3 id="invite-name"></h3>
+          <p id="invite-about"></p>
+          <button id="accept-invite" type="button">Accept</button>
+          <button id="decline-invite" type="button">Decline</button>
+        </article>
+        <div class="row">
+          <h3>Requests awaiting your decision</h3>
+          <button id="refresh-requests" type="button">Refresh</button>
+        </div>
+        <div id="meeting-request-list" aria-live="polite"></div>
       </section>
 
       <section id="panel-chat" class="panel" role="tabpanel" aria-labelledby="tab-chat" hidden>
@@ -73,6 +91,7 @@
           <label for="chat-peer">Pal</label>
           <select id="chat-peer"></select>
           <button id="refresh-pals" type="button">Refresh Pals</button>
+          <button id="remove-pal" type="button">Remove Pal</button>
           <button id="refresh-history" type="button">Refresh history</button>
         </div>
         <p id="chat-empty" class="muted">Add a Pal with an invite ticket to start chatting.</p>
@@ -136,10 +155,13 @@
       const onboarding = document.querySelector("#onboarding");
       const workspace = document.querySelector("#workspace");
       const peerSelect = document.querySelector("#chat-peer");
+      const removePalButton = document.querySelector("#remove-pal");
       const messages = document.querySelector("#messages");
       const monitorLog = document.querySelector("#monitor-log");
       const transferList = document.querySelector("#transfer-list");
       const offerList = document.querySelector("#offer-list");
+      const ticketList = document.querySelector("#ticket-list");
+      const meetingRequestList = document.querySelector("#meeting-request-list");
       const monitorLines = [];
       let selectedPeer = "";
       let transferPollingStarted = false;
@@ -155,6 +177,8 @@
         workspace.hidden = false;
         setStatus(`Core running as ${endpointId}`);
         refreshPals();
+        refreshTickets();
+        refreshMeetingRequests();
         refreshTransfers();
         refreshOffers();
         if (!transferPollingStarted) {
@@ -277,6 +301,113 @@
         return card;
       }
 
+      function renderTicket(ticket) {
+        const card = document.createElement("article");
+        card.className = "transfer-card";
+        const title = document.createElement("h4");
+        const state = ticket.expired ? "expired" : ticket.closed ? "closed" : "active";
+        title.textContent = `${ticket.label} · ${ticket.usesConsumed}/${ticket.usesTotal} uses · ${state}`;
+        card.append(title);
+        const expiry = document.createElement("p");
+        expiry.textContent = `Expires: ${new Date(ticket.expiresAt * 1000).toLocaleString()}`;
+        card.append(expiry);
+        if (ticket.link) {
+          const link = document.createElement("textarea");
+          link.rows = 3;
+          link.readOnly = true;
+          link.setAttribute("aria-label", `Invite link for ${ticket.label}`);
+          link.value = ticket.link;
+          card.append(link);
+        }
+        const revoke = document.createElement("button");
+        revoke.type = "button";
+        revoke.textContent = "Revoke ticket";
+        revoke.disabled = ticket.closed || ticket.expired;
+        revoke.addEventListener("click", async () => {
+          revoke.disabled = true;
+          try {
+            await invoke("cancel_invite_ticket", { ticketId: ticket.ticketId });
+            await refreshTickets();
+            await refreshMeetingRequests();
+            setStatus(`Revoked ticket for ${ticket.label}.`);
+          } catch (error) {
+            setStatus(`Could not revoke ticket: ${error}`);
+            revoke.disabled = false;
+          }
+        });
+        card.append(revoke);
+        return card;
+      }
+
+      async function refreshTickets() {
+        if (workspace.hidden) return;
+        try {
+          const tickets = await invoke("list_invite_tickets");
+          ticketList.replaceChildren(...tickets.map(renderTicket));
+          if (tickets.length === 0) {
+            const empty = document.createElement("p");
+            empty.className = "muted";
+            empty.textContent = "No invite tickets.";
+            ticketList.append(empty);
+          }
+        } catch (error) {
+          setStatus(`Could not load invite tickets: ${error}`);
+        }
+      }
+
+      function renderMeetingRequest(request) {
+        const card = document.createElement("article");
+        card.className = "transfer-card";
+        const title = document.createElement("h4");
+        title.textContent = `${request.inviteeProfile.display_name} · ${request.ticketLabel}`;
+        card.append(title);
+        const about = document.createElement("p");
+        about.textContent = request.inviteeProfile.about_me || "No profile description.";
+        card.append(about);
+        const actions = document.createElement("div");
+        actions.className = "row";
+        for (const [label, command] of [
+          ["Accept", "accept_meeting_request"],
+          ["Decline", "decline_meeting_request"]
+        ]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = label;
+          button.addEventListener("click", async () => {
+            button.disabled = true;
+            try {
+              await invoke(command, { requestId: request.requestId });
+              await refreshMeetingRequests();
+              await refreshTickets();
+              if (command === "accept_meeting_request") await refreshPals();
+              setStatus(`${label === "Accept" ? "Accepted" : "Declined"} request from ${request.inviteeProfile.display_name}.`);
+            } catch (error) {
+              setStatus(`Could not ${label.toLowerCase()} request: ${error}`);
+              button.disabled = false;
+            }
+          });
+          actions.append(button);
+        }
+        card.append(actions);
+        return card;
+      }
+
+      async function refreshMeetingRequests() {
+        if (workspace.hidden) return;
+        try {
+          const requests = await invoke("pending_meeting_requests");
+          meetingRequestList.replaceChildren(...requests.map(renderMeetingRequest));
+          if (requests.length === 0) {
+            const empty = document.createElement("p");
+            empty.className = "muted";
+            empty.textContent = "No pending requests.";
+            meetingRequestList.append(empty);
+          }
+        } catch (error) {
+          setStatus(`Could not load meeting requests: ${error}`);
+        }
+      }
+
       async function refreshOffers() {
         if (workspace.hidden || offerRefreshInProgress) return;
         offerRefreshInProgress = true;
@@ -347,6 +478,7 @@
             ? previous
             : (pals[0]?.endpoint_id ?? "");
           peerSelect.value = selectedPeer;
+          removePalButton.disabled = !selectedPeer;
           document.querySelector("#chat-empty").hidden = pals.length > 0;
           document.querySelector("#send-form").hidden = pals.length === 0;
           if (selectedPeer) {
@@ -383,30 +515,71 @@
       document.querySelector("#create-ticket-form").addEventListener("submit", async (event) => {
         event.preventDefault();
         const uses = document.querySelector("#ticket-uses").valueAsNumber;
+        const label = document.querySelector("#ticket-label").value.trim();
+        const ttl = document.querySelector("#ticket-ttl").valueAsNumber * 60 * 60;
         try {
-          const ticket = await invoke("create_invite_ticket", { uses });
-          document.querySelector("#created-ticket").value = ticket;
-          setStatus("Invite ticket ready. Replacing it invalidates the previous ticket.");
+          await invoke("create_invite_ticket", { label, uses, ttl });
+          await refreshTickets();
+          setStatus(`Invite ticket ready for ${label}. Share its link with your invitee.`);
         } catch (error) {
           setStatus(`Could not create invite ticket: ${error}`);
         }
       });
 
-      document.querySelector("#join-ticket-form").addEventListener("submit", async (event) => {
+      document.querySelector("#open-invite-form").addEventListener("submit", async (event) => {
         event.preventDefault();
-        const ticket = document.querySelector("#join-ticket").value.trim();
+        const link = document.querySelector("#invite-link").value.trim();
         try {
-          await invoke("join_invite_ticket", { ticket });
-          document.querySelector("#join-ticket").value = "";
-          await refreshPals();
-          setStatus("Invite accepted; the Pal was added.");
+          const profile = await invoke("open_invite", { link });
+          document.querySelector("#invite-name").textContent = profile.display_name;
+          document.querySelector("#invite-about").textContent = profile.about_me || "No profile description.";
+          document.querySelector("#invite-preview").hidden = false;
+          setStatus(`Review ${profile.display_name}'s profile before accepting.`);
         } catch (error) {
-          setStatus(`Could not join invite: ${error}`);
+          setStatus(`Could not open invite: ${error}`);
         }
       });
 
+      document.querySelector("#accept-invite").addEventListener("click", async () => {
+        try {
+          const requestId = await invoke("accept_invite");
+          document.querySelector("#invite-preview").hidden = true;
+          document.querySelector("#invite-link").value = "";
+          setStatus(`Invite accepted. Waiting for the issuer (request ${requestId}).`);
+        } catch (error) {
+          setStatus(`Could not accept invite: ${error}`);
+        }
+      });
+
+      document.querySelector("#decline-invite").addEventListener("click", async () => {
+        try {
+          await invoke("decline_invite");
+          document.querySelector("#invite-preview").hidden = true;
+          setStatus("Invite declined.");
+        } catch (error) {
+          setStatus(`Could not decline invite: ${error}`);
+        }
+      });
+
+      document.querySelector("#refresh-tickets").addEventListener("click", refreshTickets);
+      document.querySelector("#refresh-requests").addEventListener("click", refreshMeetingRequests);
+
       document.querySelector("#refresh-pals").addEventListener("click", refreshPals);
       document.querySelector("#refresh-history").addEventListener("click", refreshHistory);
+      removePalButton.addEventListener("click", async () => {
+        const endpointId = selectedPeer;
+        if (!endpointId || !window.confirm("Remove this Pal and stop active chats and transfers?")) return;
+        removePalButton.disabled = true;
+        try {
+          await invoke("remove_pal", { endpointId });
+          selectedPeer = "";
+          await refreshPals();
+          setStatus("Pal removed. Pending messages are retained and paused.");
+        } catch (error) {
+          setStatus(`Could not remove Pal: ${error}`);
+          removePalButton.disabled = !selectedPeer;
+        }
+      });
       peerSelect.addEventListener("change", async () => {
         selectedPeer = peerSelect.value;
         if (selectedPeer) {
@@ -484,6 +657,22 @@
           });
           await listen("chat-event-lagged", ({ payload }) => {
             appendMonitorLine(`Missed ${payload} chat events; refresh history to sync.`);
+          });
+          await listen("meeting-event", async ({ payload }) => {
+            if (payload.kind === "new_request") {
+              await refreshMeetingRequests();
+              setStatus(`New invite request from ${payload.inviteeProfile.display_name} (${payload.ticketLabel}).`);
+            } else if (payload.kind === "invite_outcome") {
+              setStatus(`Invite request ${payload.outcome.replace("_", " ")}.`);
+              if (payload.outcome === "accepted") await refreshPals();
+            } else if (payload.kind === "request_expired") {
+              await refreshMeetingRequests();
+              setStatus("A pending invite request timed out.");
+            }
+            appendMonitorLine(`Meeting event: ${JSON.stringify(payload)}`);
+          });
+          await listen("meeting-event-lagged", ({ payload }) => {
+            appendMonitorLine(`Missed ${payload} meeting events; refresh tickets and requests to sync.`);
           });
           if (await invoke("identity_exists")) {
             await startCore(null);

@@ -32,8 +32,8 @@ pub const ALPN: &[u8] = b"pal2pal/chat/1";
 
 const MAX_FRAME_LEN: usize = 64 * 1024;
 const MAX_HISTORY_MESSAGES: usize = 1000;
-const RECONNECT_MIN: Duration = Duration::from_secs(1);
-const RECONNECT_MAX: Duration = Duration::from_secs(10);
+const RECONNECT_BACKOFF_SECS: [u64; 6] = [2, 5, 15, 30, 60, 300];
+const RECONNECT_STABLE: Duration = Duration::from_secs(30);
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 type MessageId = [u8; 16];
@@ -65,6 +65,11 @@ struct LiveSession {
     connection: Connection,
 }
 
+struct PeerWorker {
+    id: u64,
+    cancel: watch::Sender<bool>,
+}
+
 pub struct ChatService {
     endpoint: Endpoint,
     pals: Arc<tokio::sync::RwLock<Pals>>,
@@ -72,7 +77,7 @@ pub struct ChatService {
     monitor: Monitor,
     store: Arc<MessageStore>,
     events: broadcast::Sender<ChatEvent>,
-    workers: Mutex<HashSet<EndpointId>>,
+    workers: Mutex<HashMap<EndpointId, PeerWorker>>,
     outbox_wakers: Mutex<HashMap<EndpointId, Arc<Notify>>>,
     sessions: Mutex<HashMap<EndpointId, LiveSession>>,
     shutdown: watch::Sender<bool>,
@@ -95,7 +100,7 @@ impl ChatService {
             monitor,
             store,
             events,
-            workers: Mutex::new(HashSet::new()),
+            workers: Mutex::new(HashMap::new()),
             outbox_wakers: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             shutdown,
@@ -117,6 +122,27 @@ impl ChatService {
         self.ensure_worker(remote);
         self.outbox_waker(remote).notify_one();
         Ok(())
+    }
+
+    pub fn remove_peer(&self, remote: EndpointId) {
+        if let Some(worker) = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&remote)
+        {
+            worker.cancel.send_replace(true);
+        }
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&remote)
+        {
+            session
+                .connection
+                .close(403u32.into(), b"Pal authorization was removed");
+        }
     }
 
     pub async fn send_message(
@@ -176,24 +202,42 @@ impl ChatService {
     }
 
     fn ensure_worker(self: &Arc<Self>, remote: EndpointId) {
-        let started = self
-            .workers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(remote);
-        if !started {
-            return;
+        let worker_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let (peer_cancel_sender, mut peer_cancel) = watch::channel(false);
+        {
+            let mut workers = self
+                .workers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if workers.contains_key(&remote) {
+                return;
+            }
+            workers.insert(
+                remote,
+                PeerWorker {
+                    id: worker_id,
+                    cancel: peer_cancel_sender,
+                },
+            );
         }
 
         let service = self.clone();
         let mut cancel = self.shutdown.subscribe();
         tokio::spawn(async move {
-            service.clone().run_peer(remote, &mut cancel).await;
             service
+                .clone()
+                .run_peer(remote, &mut cancel, &mut peer_cancel)
+                .await;
+            let mut workers = service
                 .workers
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&remote);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if workers
+                .get(&remote)
+                .is_some_and(|worker| worker.id == worker_id)
+            {
+                workers.remove(&remote);
+            }
         });
     }
 
@@ -206,42 +250,55 @@ impl ChatService {
             .clone()
     }
 
-    async fn run_peer(self: Arc<Self>, remote: EndpointId, cancel: &mut watch::Receiver<bool>) {
-        let mut delay = RECONNECT_MIN;
+    async fn run_peer(
+        self: Arc<Self>,
+        remote: EndpointId,
+        cancel: &mut watch::Receiver<bool>,
+        peer_cancel: &mut watch::Receiver<bool>,
+    ) {
+        let mut retry_index = 0usize;
         loop {
-            if *cancel.borrow() || !self.pals.read().await.contains(&remote) {
+            if *cancel.borrow()
+                || *peer_cancel.borrow()
+                || !self.pals.read().await.contains(&remote)
+            {
                 return;
             }
 
             let attempt = tokio::select! {
                 _ = cancel.changed() => return,
+                _ = peer_cancel.changed() => return,
                 result = self.get_or_dial(remote) => result,
             };
 
-            match attempt {
+            let delay = match attempt {
                 Ok(connection) => {
                     self.monitor
                         .log(format!("chat peer connected remote={remote}"));
-                    tokio::select! {
+                    let connected_at = std::time::Instant::now();
+                    let reason = tokio::select! {
                         _ = cancel.changed() => return,
-                        reason = connection.closed() => {
-                            self.monitor.log(format!(
-                                "chat connection closed remote={remote} reason={reason}"
-                            ));
-                        }
+                        _ = peer_cancel.changed() => return,
+                        reason = connection.closed() => reason,
+                    };
+                    self.monitor.log(format!(
+                        "chat connection closed remote={remote} reason={reason}"
+                    ));
+                    if connected_at.elapsed() >= RECONNECT_STABLE {
+                        retry_index = 0;
                     }
-                    delay = RECONNECT_MIN;
+                    next_reconnect_delay(&mut retry_index)
                 }
                 Err(error) => {
                     self.monitor
                         .log(format!("chat dial failed remote={remote} error={error:#}"));
+                    next_reconnect_delay(&mut retry_index)
                 }
-            }
+            };
 
-            if !sleep_unless_cancelled(cancel, delay).await {
+            if !sleep_unless_cancelled(cancel, peer_cancel, delay).await {
                 return;
             }
-            delay = (delay * 2).min(RECONNECT_MAX);
         }
     }
 
@@ -338,12 +395,21 @@ impl ChatService {
         connection: Connection,
         dialed_by_us: bool,
     ) -> Result<()> {
+        if !self.pals.read().await.contains(&remote) {
+            connection.close(403u32.into(), b"endpoint is not an authorized Pal");
+            return Ok(());
+        }
         let Some(session_id) = self.claim_slot(remote, &connection, dialed_by_us) else {
             self.monitor
                 .log(format!("chat duplicate connection dropped remote={remote}"));
             connection.close(0u32.into(), b"duplicate connection");
             return Ok(());
         };
+        if !self.pals.read().await.contains(&remote) {
+            self.release_slot(remote, session_id);
+            connection.close(403u32.into(), b"endpoint is not an authorized Pal");
+            return Ok(());
+        }
         self.monitor.log(format!(
             "chat connection up remote={remote} dialed_by_us={dialed_by_us}"
         ));
@@ -502,9 +568,20 @@ impl ProtocolHandler for ChatProtocol {
     }
 }
 
-async fn sleep_unless_cancelled(cancel: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+fn next_reconnect_delay(retry_index: &mut usize) -> Duration {
+    let seconds = RECONNECT_BACKOFF_SECS[*retry_index];
+    *retry_index = (*retry_index + 1).min(RECONNECT_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(seconds)
+}
+
+async fn sleep_unless_cancelled(
+    cancel: &mut watch::Receiver<bool>,
+    peer_cancel: &mut watch::Receiver<bool>,
+    delay: Duration,
+) -> bool {
     tokio::select! {
         _ = cancel.changed() => false,
+        _ = peer_cancel.changed() => false,
         _ = tokio::time::sleep(delay) => true,
     }
 }
@@ -618,5 +695,14 @@ mod tests {
     fn a_newer_connection_in_the_same_direction_replaces_the_old_one() {
         assert!(!keep_existing(true, false, false));
         assert!(!keep_existing(false, true, true));
+    }
+
+    #[test]
+    fn reconnect_delay_grows_for_repeated_short_lived_connections() {
+        let mut retry_index = 0;
+        let delays = (0..8)
+            .map(|_| next_reconnect_delay(&mut retry_index).as_secs())
+            .collect::<Vec<_>>();
+        assert_eq!(delays, [2, 5, 15, 30, 60, 300, 300, 300]);
     }
 }

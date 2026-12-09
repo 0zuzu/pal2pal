@@ -58,6 +58,8 @@ pub struct FilesConfig {
     pub download_dir: Option<PathBuf>,
     /// Restore saved file offers when the transfer service starts.
     pub auto_reinstate_offers: bool,
+    /// Resume unfinished downloads when the transfer service starts.
+    pub auto_resume_downloads: bool,
 }
 
 impl Default for FilesConfig {
@@ -65,6 +67,7 @@ impl Default for FilesConfig {
         Self {
             download_dir: None,
             auto_reinstate_offers: true,
+            auto_resume_downloads: true,
         }
     }
 }
@@ -226,6 +229,14 @@ mod tests {
         assert!(matches!(status, LoadStatus::Loaded));
         assert_eq!(store.get().network.preferred_port_ipv4, 30001);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unfinished_downloads_resume_by_default_and_in_older_settings_files() {
+        assert!(Config::default().files.auto_resume_downloads);
+
+        let config = Config::parse("[files]\nauto_reinstate_offers = true\n").unwrap();
+        assert!(config.files.auto_resume_downloads);
     }
 
     #[test]

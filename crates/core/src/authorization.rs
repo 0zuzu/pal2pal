@@ -49,10 +49,6 @@ impl AuthorizationHook {
             return Some("cannot connect to this endpoint");
         }
 
-        // Meeting peers are authenticated by the invitation ticket and its secret.
-        if alpn == crate::meeting::ALPN {
-            return None;
-        }
         if !self.allowed_alpns.iter().any(|allowed| allowed == alpn) {
             return Some("unauthorized ALPN");
         }
@@ -147,11 +143,7 @@ impl EndpointHooks for AuthorizationHook {
         self.monitor.log(format!(
             "attempting outgoing connection remote_addr={remote_addr:?} alpn={alpn:?}"
         ));
-        let is_pal = if alpn == crate::meeting::ALPN {
-            false
-        } else {
-            self.pals.read().await.contains(&remote_addr.id)
-        };
+        let is_pal = self.pals.read().await.contains(&remote_addr.id);
         if let Some(reason) = self.outgoing_rejection_reason(&remote_addr.id, alpn, is_pal) {
             self.monitor.log(format!(
                 "rejecting outgoing connection remote={} alpn={alpn:?} reason={reason}",
@@ -195,7 +187,7 @@ impl EndpointHooks for AuthorizationHook {
             }
         }
 
-        if alpn != crate::meeting::ALPN && self.pals.read().await.contains(&remote_id) {
+        if self.pals.read().await.contains(&remote_id) {
             Self::watch_paths(connection, self.address_cache.clone(), self.monitor.clone());
             Self::cache_selected_direct_path(
                 connection,

@@ -10,19 +10,25 @@ use pal2pal_core::{
     chat::ChatMessage,
     config::Config,
     identity,
-    meeting::{self, MeetingService},
+    meeting::{InviteTicket, PendingRequestSummary, TicketSummary},
     monitor::Monitor,
     pals::Pal,
     transfer::{DownloadState, OfferTicket, PathKind},
 };
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 
 #[derive(Default)]
 struct AppState {
     core: Mutex<Option<Arc<Core>>>,
-    meeting: Mutex<Option<MeetingService>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InviteTicketResult {
+    ticket: InviteTicket,
+    link: String,
 }
 
 #[derive(Serialize)]
@@ -85,6 +91,7 @@ async fn start_core(
                 .map_err(|error| format!("{error:#}"))?,
         );
         let mut chat_events = core.chat.subscribe();
+        let mut meeting_events = core.meeting.subscribe();
         let monitor_app = app.clone();
         tauri::async_runtime::spawn(async move {
             loop {
@@ -96,6 +103,22 @@ async fn start_core(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                         let _ = monitor_app.emit("core-event-lagged", count);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        let meeting_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match meeting_events.recv().await {
+                    Ok(event) => {
+                        if meeting_app.emit("meeting-event", event).is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
+                        let _ = meeting_app.emit("meeting-event-lagged", count);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -138,52 +161,111 @@ async fn list_pals(state: State<'_, AppState>) -> Result<Vec<Pal>, String> {
 }
 
 #[tauri::command]
-async fn create_invite_ticket(state: State<'_, AppState>, uses: u64) -> Result<String, String> {
+async fn remove_pal(state: State<'_, AppState>, endpoint_id: String) -> Result<bool, String> {
+    let remote = endpoint_id
+        .parse::<EndpointId>()
+        .map_err(|error| error.to_string())?;
     let core = running_core(&state).await?;
-    let mut meeting = state.meeting.lock().await;
-    if let Some(service) = meeting.as_ref() {
-        service
-            .set_uses(uses)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-    } else {
-        *meeting = Some(
-            MeetingService::start(
-                core.identity.secret_key.public(),
-                core.endpoint.addr(),
-                core.local_profile.clone(),
-                core.pals.clone(),
-                core.address_cache.clone(),
-                uses,
-                core.monitor.clone(),
-            )
-            .await
-            .map_err(|error| format!("{error:#}"))?,
-        );
-    }
-
-    meeting
-        .as_ref()
-        .ok_or_else(|| "meeting service failed to start".to_owned())?
-        .ticket()
+    core.remove_pal(remote)
         .await
         .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
-async fn join_invite_ticket(state: State<'_, AppState>, ticket: String) -> Result<(), String> {
+async fn create_invite_ticket(
+    state: State<'_, AppState>,
+    label: String,
+    uses: u64,
+    ttl: u64,
+) -> Result<InviteTicketResult, String> {
     let core = running_core(&state).await?;
-    meeting::join(
-        &core.endpoint,
-        &ticket,
-        core.identity.secret_key.public(),
-        core.local_profile.clone(),
-        core.pals.clone(),
-        core.address_cache.clone(),
-        core.monitor.clone(),
-    )
-    .await
-    .map_err(|error| format!("{error:#}"))
+    let (ticket, link) = core
+        .meeting
+        .create_ticket(label, uses, ttl)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(InviteTicketResult { ticket, link })
+}
+
+#[tauri::command]
+async fn list_invite_tickets(state: State<'_, AppState>) -> Result<Vec<TicketSummary>, String> {
+    let core = running_core(&state).await?;
+    core.meeting
+        .list_tickets()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn cancel_invite_ticket(state: State<'_, AppState>, ticket_id: String) -> Result<(), String> {
+    let core = running_core(&state).await?;
+    core.meeting
+        .cancel_ticket(&ticket_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn pending_meeting_requests(
+    state: State<'_, AppState>,
+) -> Result<Vec<PendingRequestSummary>, String> {
+    let core = running_core(&state).await?;
+    core.meeting
+        .pending_requests()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn accept_meeting_request(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), String> {
+    let core = running_core(&state).await?;
+    core.meeting
+        .accept(&request_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn decline_meeting_request(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), String> {
+    let core = running_core(&state).await?;
+    core.meeting
+        .decline(&request_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn open_invite(
+    state: State<'_, AppState>,
+    link: String,
+) -> Result<pal2pal_core::pals::PalProfile, String> {
+    let core = running_core(&state).await?;
+    core.meeting
+        .open_invite(&link)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn accept_invite(state: State<'_, AppState>) -> Result<String, String> {
+    let core = running_core(&state).await?;
+    core.meeting
+        .accept_invite()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn decline_invite(state: State<'_, AppState>) -> Result<(), String> {
+    let core = running_core(&state).await?;
+    core.meeting.decline_invite().await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -353,14 +435,22 @@ async fn set_preferred_ports(
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             identity_exists,
             start_core,
             list_pals,
+            remove_pal,
             create_invite_ticket,
-            join_invite_ticket,
+            list_invite_tickets,
+            cancel_invite_ticket,
+            pending_meeting_requests,
+            accept_meeting_request,
+            decline_meeting_request,
+            open_invite,
+            accept_invite,
+            decline_invite,
             start_chat,
             send_chat_message,
             get_chat_history,
@@ -372,6 +462,17 @@ fn main() {
             get_config,
             set_preferred_ports
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run Pal2Pal");
+        .build(tauri::generate_context!())
+        .expect("failed to build Pal2Pal");
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            let state = app_handle.state::<AppState>();
+            let core = tauri::async_runtime::block_on(async { state.core.lock().await.take() });
+            if let Some(core) = core {
+                if let Err(error) = tauri::async_runtime::block_on(core.shutdown()) {
+                    eprintln!("failed to shut down Pal2Pal core: {error:#}");
+                }
+            }
+        }
+    });
 }

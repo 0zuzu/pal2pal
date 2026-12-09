@@ -6,6 +6,7 @@ pub mod chat;
 pub mod config;
 pub mod crypto;
 pub mod identity;
+mod instance;
 pub mod meeting;
 pub mod monitor;
 pub mod offers;

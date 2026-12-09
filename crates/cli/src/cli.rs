@@ -1,6 +1,5 @@
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -8,9 +7,7 @@ use iroh::{Endpoint, EndpointId};
 use pal2pal_core::{
     address_cache::{PalAddressBuilder, PeerAddressCache, unix_now},
     bench, identity,
-    meeting::{self, MeetingService},
-    monitor::Monitor,
-    pals::{PalProfile, Pals},
+    pals::Pals,
     transfer::{self, DownloadState, OfferTicket},
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -103,60 +100,6 @@ async fn ping_peer(
     Ok(())
 }
 
-async fn run_meeting_command(
-    meeting_service: &mut Option<MeetingService>,
-    uses: Option<u64>,
-    local_endpoint_id: iroh::EndpointId,
-    local_endpoint_addr: iroh::EndpointAddr,
-    local_profile: &PalProfile,
-    pals: Arc<RwLock<Pals>>,
-    address_cache: Arc<RwLock<PeerAddressCache>>,
-    monitor: Monitor,
-) -> Result<()> {
-    if let Some(uses) = uses {
-        match meeting_service {
-            Some(service) => service.set_uses(uses).await?,
-            None => {
-                *meeting_service = Some(
-                    MeetingService::start(
-                        local_endpoint_id,
-                        local_endpoint_addr,
-                        local_profile.clone(),
-                        pals.clone(),
-                        address_cache.clone(),
-                        uses,
-                        monitor,
-                    )
-                    .await?,
-                );
-            }
-        }
-    } else if meeting_service.is_none() {
-        *meeting_service = Some(
-            MeetingService::start(
-                local_endpoint_id,
-                local_endpoint_addr,
-                local_profile.clone(),
-                pals,
-                address_cache,
-                1,
-                monitor,
-            )
-            .await?,
-        );
-    }
-
-    let service = meeting_service
-        .as_ref()
-        .ok_or_else(|| anyhow!("meeting service failed to start"))?;
-    let ticket = service.ticket().await?;
-    println!(
-        "Meeting ticket ({} uses remaining):\n{ticket}",
-        service.remaining_uses().await
-    );
-    Ok(())
-}
-
 pub async fn run() -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let display_name = match identity::load_identity()? {
@@ -183,16 +126,12 @@ pub async fn run() -> Result<()> {
         );
     }
 
-    let local_endpoint_id = core.identity.secret_key.public();
-    let local_profile = core.local_profile.clone();
     let endpoint = &core.endpoint;
     let pals = &core.pals;
     let address_cache = &core.address_cache;
     let monitor = &core.monitor;
     let chat = &core.chat;
     let transfers = &core.transfers;
-
-    let mut meetings = None;
 
     print_help();
 
@@ -213,52 +152,48 @@ pub async fn run() -> Result<()> {
             "help" => print_help(),
             "id" => println!("{}", endpoint.id()),
             "ticket" => {
-                let uses = match parts.next() {
-                    Some(value) => match value.parse::<u64>() {
-                        Ok(uses) => Some(uses),
-                        Err(_) => {
-                            println!("usage: ticket [positive-use-count]");
-                            println!();
-                            continue;
-                        }
-                    },
-                    None => None,
+                let uses = match parts.next().map(str::parse::<u64>).transpose() {
+                    Ok(Some(uses)) => uses,
+                    Ok(None) => 1,
+                    Err(_) => {
+                        println!("usage: ticket [positive-use-count]");
+                        println!();
+                        continue;
+                    }
                 };
-                if let Err(error) = run_meeting_command(
-                    &mut meetings,
-                    uses,
-                    local_endpoint_id,
-                    endpoint.addr(),
-                    &local_profile,
-                    pals.clone(),
-                    address_cache.clone(),
-                    monitor.clone(),
-                )
-                .await
+                match core
+                    .meeting
+                    .create_ticket("CLI invite".to_owned(), uses, 3 * 60 * 60)
+                    .await
                 {
-                    println!("Meeting ticket unavailable: {error:#}");
+                    Ok((_, link)) => println!("Meeting invite:\n{link}"),
+                    Err(error) => println!("Meeting ticket unavailable: {error:#}"),
                 }
             }
             "meet" => {
-                let Some(ticket) = parts.next() else {
+                let Some(link) = parts.next() else {
                     println!("usage: meet <ticket>");
                     println!();
                     continue;
                 };
-                if let Err(error) = meeting::join(
-                    &endpoint,
-                    ticket,
-                    local_endpoint_id,
-                    local_profile.clone(),
-                    pals.clone(),
-                    address_cache.clone(),
-                    monitor.clone(),
-                )
-                .await
-                {
-                    println!("Meeting failed: {error:#}");
-                } else {
-                    println!("Meeting complete; Pal records synchronized.");
+                match core.meeting.open_invite(link).await {
+                    Ok(profile) => {
+                        println!("Invite from {}. Accept? [y/N]", profile.display_name);
+                        print!("> ");
+                        std::io::stdout().flush()?;
+                        if lines
+                            .next_line()
+                            .await?
+                            .is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y"))
+                        {
+                            let request_id = core.meeting.accept_invite().await?;
+                            println!("Invite request {request_id} is pending.");
+                        } else {
+                            core.meeting.decline_invite().await;
+                            println!("Invite declined.");
+                        }
+                    }
+                    Err(error) => println!("Meeting invite failed: {error:#}"),
                 }
             }
             "monitor" => match monitor.open_console() {
@@ -482,10 +417,6 @@ pub async fn run() -> Result<()> {
             other => println!("unknown command '{other}', type 'help'"),
         }
         println!();
-    }
-
-    if let Some(meetings) = meetings {
-        meetings.shutdown().await?;
     }
 
     core.shutdown().await?;
