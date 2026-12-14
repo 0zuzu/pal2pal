@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow = "1.0.104"
 dirs = "7.0.0"
+data-encoding = "2.11.1"
 hex = "0.4.3"
 hkdf = "0.12.4"
 iroh = "1.4.1"

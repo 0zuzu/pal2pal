@@ -23,15 +23,18 @@ use crate::{
     address_cache::{PalAddressBuilder, PeerAddressCache, unix_now},
     monitor::Monitor,
     pals::Pals,
+    protocol_guard::{is_authorization_close, is_peer_authorization_rejection},
     storage::MessageStore,
+    task_supervisor::TaskSupervisor,
+    wire::{self, MAX_FRAME_LEN},
 };
 
 pub use crate::storage::ChatMessage;
 
 pub const ALPN: &[u8] = b"pal2pal/chat/1";
 
-const MAX_FRAME_LEN: usize = 64 * 1024;
 const MAX_HISTORY_MESSAGES: usize = 1000;
+const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 const RECONNECT_BACKOFF_SECS: [u64; 6] = [2, 5, 15, 30, 60, 300];
 const RECONNECT_STABLE: Duration = Duration::from_secs(30);
 
@@ -76,10 +79,12 @@ pub struct ChatService {
     address_cache: Arc<tokio::sync::RwLock<PeerAddressCache>>,
     monitor: Monitor,
     store: Arc<MessageStore>,
+    task_supervisor: Arc<TaskSupervisor>,
     events: broadcast::Sender<ChatEvent>,
     workers: Mutex<HashMap<EndpointId, PeerWorker>>,
     outbox_wakers: Mutex<HashMap<EndpointId, Arc<Notify>>>,
     sessions: Mutex<HashMap<EndpointId, LiveSession>>,
+    authorization_denied: Mutex<HashSet<EndpointId>>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -90,6 +95,7 @@ impl ChatService {
         address_cache: Arc<tokio::sync::RwLock<PeerAddressCache>>,
         store: Arc<MessageStore>,
         monitor: Monitor,
+        task_supervisor: Arc<TaskSupervisor>,
     ) -> Self {
         let (events, _) = broadcast::channel(256);
         let (shutdown, _) = watch::channel(false);
@@ -99,10 +105,12 @@ impl ChatService {
             address_cache,
             monitor,
             store,
+            task_supervisor,
             events,
             workers: Mutex::new(HashMap::new()),
             outbox_wakers: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            authorization_denied: Mutex::new(HashSet::new()),
             shutdown,
         }
     }
@@ -119,6 +127,9 @@ impl ChatService {
 
     pub async fn start_conversation(self: &Arc<Self>, remote: EndpointId) -> Result<()> {
         self.validate_peer(remote).await?;
+        if self.clear_authorization_denial(remote) {
+            self.cancel_worker(remote);
+        }
         self.ensure_worker(remote);
         self.outbox_waker(remote).notify_one();
         Ok(())
@@ -132,6 +143,9 @@ impl ChatService {
             .remove(&remote)
         {
             worker.cancel.send_replace(true);
+        }
+        if self.clear_authorization_denial(remote) {
+            self.cancel_worker(remote);
         }
         if let Some(session) = self
             .sessions
@@ -187,8 +201,39 @@ impl ChatService {
         }
     }
 
+    pub(crate) async fn resume_peer(self: &Arc<Self>, remote: EndpointId) -> Result<()> {
+        if !self.pals.read().await.contains(&remote) {
+            return Ok(());
+        }
+        self.clear_authorization_denial(remote);
+        if self.store.pending_peers().await?.contains(&remote) {
+            self.ensure_worker(remote);
+            self.outbox_waker(remote).notify_one();
+        }
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
+        let workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for worker in workers.values() {
+            worker.cancel.send_replace(true);
+        }
+        drop(workers);
+        let sessions = std::mem::take(
+            &mut *self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for (_, session) in sessions {
+            session
+                .connection
+                .close(0u32.into(), b"application is shutting down");
+        }
     }
 
     async fn validate_peer(&self, remote: EndpointId) -> Result<()> {
@@ -202,6 +247,14 @@ impl ChatService {
     }
 
     fn ensure_worker(self: &Arc<Self>, remote: EndpointId) {
+        if self
+            .authorization_denied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&remote)
+        {
+            return;
+        }
         let worker_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let (peer_cancel_sender, mut peer_cancel) = watch::channel(false);
         {
@@ -223,7 +276,7 @@ impl ChatService {
 
         let service = self.clone();
         let mut cancel = self.shutdown.subscribe();
-        tokio::spawn(async move {
+        if !self.task_supervisor.spawn(async move {
             service
                 .clone()
                 .run_peer(remote, &mut cancel, &mut peer_cancel)
@@ -238,7 +291,18 @@ impl ChatService {
             {
                 workers.remove(&remote);
             }
-        });
+        }) {
+            let mut workers = self
+                .workers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if workers
+                .get(&remote)
+                .is_some_and(|worker| worker.id == worker_id)
+            {
+                workers.remove(&remote);
+            }
+        }
     }
 
     fn outbox_waker(&self, remote: EndpointId) -> Arc<Notify> {
@@ -260,6 +324,7 @@ impl ChatService {
         loop {
             if *cancel.borrow()
                 || *peer_cancel.borrow()
+                || self.is_authorization_denied(remote)
                 || !self.pals.read().await.contains(&remote)
             {
                 return;
@@ -284,6 +349,10 @@ impl ChatService {
                     self.monitor.log(format!(
                         "chat connection closed remote={remote} reason={reason}"
                     ));
+                    if is_authorization_close(&reason) {
+                        self.mark_authorization_denied(remote, &reason);
+                        return;
+                    }
                     if connected_at.elapsed() >= RECONNECT_STABLE {
                         retry_index = 0;
                     }
@@ -292,6 +361,10 @@ impl ChatService {
                 Err(error) => {
                     self.monitor
                         .log(format!("chat dial failed remote={remote} error={error:#}"));
+                    if is_peer_authorization_rejection(&error) {
+                        self.mark_authorization_denied(remote, &error);
+                        return;
+                    }
                     next_reconnect_delay(&mut retry_index)
                 }
             };
@@ -302,6 +375,41 @@ impl ChatService {
         }
     }
 
+    fn is_authorization_denied(&self, remote: EndpointId) -> bool {
+        self.authorization_denied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&remote)
+    }
+
+    fn clear_authorization_denial(&self, remote: EndpointId) -> bool {
+        self.authorization_denied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&remote)
+    }
+
+    fn cancel_worker(&self, remote: EndpointId) {
+        if let Some(worker) = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&remote)
+        {
+            worker.cancel.send_replace(true);
+        }
+    }
+
+    fn mark_authorization_denied(&self, remote: EndpointId, reason: &(dyn std::fmt::Display + '_)) {
+        self.authorization_denied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(remote);
+        self.monitor.log(format!(
+            "chat paused remote={remote}: peer rejected authorization ({reason})"
+        ));
+    }
+
     async fn get_or_dial(self: &Arc<Self>, remote: EndpointId) -> Result<Connection> {
         if let Some(connection) = self.live_connection(remote) {
             return Ok(connection);
@@ -310,7 +418,7 @@ impl ChatService {
         let connection = self.dial(remote).await?;
         let service = self.clone();
         let session_connection = connection.clone();
-        tokio::spawn(async move {
+        if !self.task_supervisor.spawn(async move {
             if let Err(error) = service
                 .run_connection(remote, session_connection, true)
                 .await
@@ -319,7 +427,9 @@ impl ChatService {
                     "chat connection ended remote={remote} error={error:#}"
                 ));
             }
-        });
+        }) {
+            connection.close(0u32.into(), b"application is shutting down");
+        }
         Ok(connection)
     }
 
@@ -332,7 +442,19 @@ impl ChatService {
             .cloned()
             .ok_or_else(|| anyhow!("endpoint is not an authorized Pal"))?;
         let addr = PalAddressBuilder::build(&pal, &*self.address_cache.read().await, unix_now()?);
-        Ok(self.endpoint.connect(addr, ALPN).await?)
+        let mut shutdown = self.shutdown.subscribe();
+        let connection = tokio::select! {
+            _ = shutdown.changed() => bail!("chat service is shutting down"),
+            result = tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, ALPN)) => {
+                result
+                    .map_err(|_| anyhow!("timed out connecting to Pal"))??
+            }
+        };
+        if !self.pals.read().await.contains(&remote) || *self.shutdown.borrow() {
+            connection.close(403u32.into(), b"Pal authorization is no longer active");
+            bail!("endpoint is not an authorized Pal");
+        }
+        Ok(connection)
     }
 
     fn live_connection(&self, remote: EndpointId) -> Option<Connection> {
@@ -597,44 +719,23 @@ async fn read_frames(mut receive: RecvStream, frames: mpsc::Sender<Result<Frame>
 }
 
 async fn send_frame(send: &mut SendStream, frame: &Frame) -> Result<()> {
-    let bytes = encode_frame(frame)?;
-    let length = u32::try_from(bytes.len()).context("chat frame length overflow")?;
-    send.write_all(&length.to_be_bytes()).await?;
-    send.write_all(&bytes).await?;
-    Ok(())
+    wire::send(send, frame).await
 }
 
+#[cfg(test)]
 fn encode_frame(frame: &Frame) -> Result<Vec<u8>> {
-    let bytes = postcard::to_allocvec(frame).context("failed to serialize chat frame")?;
-    if bytes.is_empty() || bytes.len() > MAX_FRAME_LEN {
-        bail!("chat frame is empty or too large");
-    }
-    Ok(bytes)
+    wire::encode(frame).context("failed to encode chat frame")
 }
 
 async fn read_frame(receive: &mut RecvStream) -> Result<Frame> {
-    let mut length_bytes = [0u8; 4];
-    receive
-        .read_exact(&mut length_bytes)
+    wire::receive(receive)
         .await
-        .context("failed to read chat frame length")?;
-    let length = u32::from_be_bytes(length_bytes) as usize;
-    if length == 0 || length > MAX_FRAME_LEN {
-        bail!("chat frame length is invalid");
-    }
-    let mut bytes = vec![0u8; length];
-    receive
-        .read_exact(&mut bytes)
-        .await
-        .context("failed to read chat frame payload")?;
-    decode_frame(&bytes)
+        .context("failed to read chat frame")
 }
 
+#[cfg(test)]
 fn decode_frame(bytes: &[u8]) -> Result<Frame> {
-    if bytes.is_empty() || bytes.len() > MAX_FRAME_LEN {
-        bail!("chat frame length is invalid");
-    }
-    postcard::from_bytes(bytes).context("failed to deserialize chat frame")
+    wire::decode(bytes).context("failed to decode chat frame")
 }
 
 fn new_message_id() -> MessageId {

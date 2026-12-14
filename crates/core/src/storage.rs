@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS outgoing_invites (
 ";
 
 const SCHEMA_VERSION: i64 = 2;
+pub(crate) const MEETING_REQUEST_TTL_SECS: u64 = 24 * 60 * 60;
 #[cfg(test)]
 static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -863,13 +864,14 @@ impl MeetingStore {
         self.db
             .call(move |connection| -> rusqlite::Result<Vec<[u8; 16]>> {
                 let transaction = connection.unchecked_transaction()?;
+                let request_cutoff = to_db_i64(now.saturating_sub(MEETING_REQUEST_TTL_SECS))?;
                 let now = to_db_i64(now)?;
                 let expired_requests = {
                     let mut statement = transaction.prepare(
                         "SELECT request_id FROM meeting_requests
                          WHERE state = 'pending' AND created_at <= ?1",
                     )?;
-                    let rows = statement.query_map([now.saturating_sub(24 * 60 * 60)], |row| {
+                    let rows = statement.query_map([request_cutoff], |row| {
                         parse_id_text(&row.get::<_, String>(0)?)
                     })?;
                     rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -877,7 +879,7 @@ impl MeetingStore {
                 transaction.execute(
                     "UPDATE meeting_requests SET state = 'declined', decided_at = ?1
                      WHERE state = 'pending' AND created_at <= ?2",
-                    params![now, now.saturating_sub(24 * 60 * 60)],
+                    params![now, request_cutoff],
                 )?;
                 transaction.execute(
                     "DELETE FROM meeting_requests WHERE acked = 1
@@ -905,7 +907,7 @@ impl MeetingStore {
                                    AND decided_at >= ?2)",
                     params![
                         to_db_i64(now)?,
-                        to_db_i64(now.saturating_sub(24 * 60 * 60))?
+                        to_db_i64(now.saturating_sub(MEETING_REQUEST_TTL_SECS))?
                     ],
                     |row| row.get(0),
                 )

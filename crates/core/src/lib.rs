@@ -11,7 +11,10 @@ pub mod meeting;
 pub mod monitor;
 pub mod offers;
 pub mod pals;
+mod protocol_guard;
 pub mod storage;
+mod task_supervisor;
 pub mod transfer;
+mod wire;
 
 pub use app::Core;

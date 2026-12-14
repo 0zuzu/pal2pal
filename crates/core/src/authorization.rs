@@ -11,6 +11,7 @@ use crate::{
     address_cache::{PeerAddressCache, unix_now},
     monitor::Monitor,
     pals::Pals,
+    task_supervisor::TaskSupervisor,
 };
 
 #[derive(Debug)]
@@ -20,15 +21,17 @@ pub struct AuthorizationHook {
     address_cache: Arc<RwLock<PeerAddressCache>>,
     allowed_alpns: Vec<Vec<u8>>,
     monitor: Monitor,
+    task_supervisor: Arc<TaskSupervisor>,
 }
 
 impl AuthorizationHook {
-    pub fn new(
+    pub(crate) fn new(
         local_endpoint_id: EndpointId,
         pals: Arc<RwLock<Pals>>,
         address_cache: Arc<RwLock<PeerAddressCache>>,
         allowed_alpns: Vec<Vec<u8>>,
         monitor: Monitor,
+        task_supervisor: Arc<TaskSupervisor>,
     ) -> Self {
         Self {
             local_endpoint_id,
@@ -36,6 +39,7 @@ impl AuthorizationHook {
             address_cache,
             allowed_alpns,
             monitor,
+            task_supervisor,
         }
     }
 
@@ -101,14 +105,24 @@ impl AuthorizationHook {
         connection: &Connection,
         address_cache: Arc<RwLock<PeerAddressCache>>,
         monitor: Monitor,
+        task_supervisor: Arc<TaskSupervisor>,
     ) {
         let remote = connection.remote_id().fmt_short();
         let remote_id = connection.remote_id();
         let mut path_events = connection.path_events();
         let handle = connection.weak_handle();
+        let mut shutdown = task_supervisor.subscribe();
+        let startup_monitor = monitor.clone();
 
-        tokio::spawn(async move {
-            while let Some(event) = path_events.next().await {
+        if !task_supervisor.spawn(async move {
+            loop {
+                let event = tokio::select! {
+                    _ = shutdown.changed() => break,
+                    event = path_events.next() => match event {
+                        Some(event) => event,
+                        None => break,
+                    },
+                };
                 monitor.log(format!(
                     "connection path event remote={remote} event={event:?}"
                 ));
@@ -130,7 +144,11 @@ impl AuthorizationHook {
                 }
             }
             monitor.log(format!("connection closed remote={remote}"));
-        });
+        }) {
+            startup_monitor.log(format!(
+                "skipped path watcher for remote={remote}: app is shutting down"
+            ));
+        }
     }
 }
 
@@ -188,7 +206,12 @@ impl EndpointHooks for AuthorizationHook {
         }
 
         if self.pals.read().await.contains(&remote_id) {
-            Self::watch_paths(connection, self.address_cache.clone(), self.monitor.clone());
+            Self::watch_paths(
+                connection,
+                self.address_cache.clone(),
+                self.monitor.clone(),
+                self.task_supervisor.clone(),
+            );
             Self::cache_selected_direct_path(
                 connection,
                 remote_id,

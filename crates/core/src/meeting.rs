@@ -1,10 +1,11 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use data_encoding::BASE32_NOPAD;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Signature,
     endpoint::{Connection, presets},
@@ -14,19 +15,20 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::{
-    sync::{Mutex, Notify, RwLock, broadcast},
-    task::JoinHandle,
+    sync::{Mutex, Notify, broadcast, watch},
+    time::timeout,
 };
 
 use crate::{
-    address_cache::PeerAddressCache,
     monitor::Monitor,
-    pals::{Pal, PalProfile, Pals},
+    pals::{PalDirectory, PalProfile},
+    protocol_guard::{ProtocolGuard, ProtocolGuardControl},
     storage::{
-        DecisionResult, InsertRequestResult, MeetingStore, OutgoingInvite, StoredRequest,
-        StoredTicket,
+        DecisionResult, InsertRequestResult, MEETING_REQUEST_TTL_SECS, MeetingStore,
+        OutgoingInvite, StoredRequest, StoredTicket,
     },
-    transfer::TransferService,
+    task_supervisor::TaskSupervisor,
+    wire,
 };
 
 pub const MEETING_ALPN: &[u8] = b"pal2pal/meeting/2";
@@ -34,13 +36,20 @@ pub const MEETING_ALPN: &[u8] = b"pal2pal/meeting/2";
 const TICKET_SCHEME: &str = "pal2pal://invite/";
 const TICKET_VERSION: u8 = 1;
 const MAX_ENCODED_TICKET_LEN: usize = 1024;
-const MAX_FRAME_LEN: usize = 64 * 1024;
+const MAX_PENDING_INVITES: usize = 64;
 const ENDPOINT_ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
+const OUTGOING_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBMIT_WAIT: Duration = Duration::from_secs(9);
 const SUBMIT_READ_TIMEOUT: Duration = Duration::from_secs(24);
 const SUBMIT_SIGNATURE_DOMAIN: &[u8] = b"pal2pal/meeting/submit-v1";
 const OUTGOING_TTL: u64 = 25 * 60 * 60;
+const MEETING_HANDLER_TIMEOUT: Duration = Duration::from_secs(60);
+const MEETING_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+const RECONCILE_RETRY_DELAY: Duration = Duration::from_secs(1);
+const CLOSE_CODE_FORBIDDEN: u32 = 403;
+const CLOSE_CODE_NORMAL: u32 = 0;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,7 +69,9 @@ impl InviteTicket {
         }
         Ok(format!(
             "{TICKET_SCHEME}{}",
-            base32_encode(&postcard::to_allocvec(self)?)
+            BASE32_NOPAD
+                .encode(&postcard::to_allocvec(self)?)
+                .to_ascii_lowercase()
         ))
     }
 
@@ -77,7 +88,8 @@ impl InviteTicket {
         {
             bail!("invalid meeting ticket encoding");
         }
-        let ticket: Self = postcard::from_bytes(&base32_decode(encoded)?)?;
+        let encoded = encoded.to_ascii_uppercase();
+        let ticket: Self = postcard::from_bytes(&BASE32_NOPAD.decode(encoded.as_bytes())?)?;
         if ticket.v != TICKET_VERSION {
             bail!("unsupported meeting ticket version");
         }
@@ -97,6 +109,13 @@ pub struct TicketSummary {
     pub uses_total: u64,
     pub uses_consumed: u64,
     pub closed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenInvite {
+    pub handle: String,
+    pub profile: PalProfile,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -136,6 +155,7 @@ enum Request {
     Open {
         ticket_id: [u8; 16],
         secret: [u8; 32],
+        // Keep this in the v2 frame layout for compatibility with existing peers.
         request_id: [u8; 16],
     },
     Submit {
@@ -172,97 +192,136 @@ struct PendingInvite {
 struct MeetingServer {
     endpoint: Endpoint,
     router: Router,
+    protocol_guard: ProtocolGuardControl,
 }
+
+type OutgoingTasks = HashMap<[u8; 16], (EndpointId, watch::Sender<bool>)>;
 
 struct MeetingInner {
     store: MeetingStore,
-    local_endpoint_id: EndpointId,
     local_secret_key: SecretKey,
     main_endpoint: Endpoint,
     local_profile: PalProfile,
-    pals: Arc<RwLock<Pals>>,
-    address_cache: Arc<RwLock<PeerAddressCache>>,
-    transfers: Option<Arc<TransferService>>,
+    pal_directory: PalDirectory,
     monitor: Monitor,
+    task_supervisor: Arc<TaskSupervisor>,
+    shutdown: watch::Sender<bool>,
     server: Mutex<Option<MeetingServer>>,
     lifecycle_lock: Mutex<()>,
-    inactive_tickets: Mutex<HashMap<[u8; 16], TicketSummary>>,
-    invite: Mutex<Option<PendingInvite>>,
-    waiters: Mutex<HashMap<[u8; 16], Arc<Notify>>>,
+    outgoing_lifecycle_lock: Mutex<()>,
+    reconcile_requested: Notify,
+    inactive_tickets: StdMutex<HashMap<[u8; 16], TicketSummary>>,
+    invites: Mutex<HashMap<[u8; 16], PendingInvite>>,
+    request_changed: Notify,
     decision_lock: Mutex<()>,
-    outgoing_tasks: Mutex<Vec<JoinHandle<()>>>,
+    outgoing_tasks: Mutex<OutgoingTasks>,
     events: broadcast::Sender<MeetingEvent>,
 }
 
 pub struct MeetingService {
     inner: Arc<MeetingInner>,
-    maintenance: Mutex<Option<JoinHandle<()>>>,
+}
+
+pub(crate) struct MeetingDependencies {
+    pub(crate) store: MeetingStore,
+    pub(crate) local_secret_key: SecretKey,
+    pub(crate) main_endpoint: Endpoint,
+    pub(crate) local_profile: PalProfile,
+    pub(crate) pal_directory: PalDirectory,
+    pub(crate) monitor: Monitor,
+    pub(crate) task_supervisor: Arc<TaskSupervisor>,
 }
 
 impl MeetingService {
-    pub(crate) async fn start(
-        store: MeetingStore,
-        local_endpoint_id: EndpointId,
-        local_secret_key: SecretKey,
-        main_endpoint: Endpoint,
-        local_profile: PalProfile,
-        pals: Arc<RwLock<Pals>>,
-        address_cache: Arc<RwLock<PeerAddressCache>>,
-        transfers: Arc<TransferService>,
-        monitor: Monitor,
-    ) -> Result<Self> {
-        let (events, _) = broadcast::channel(128);
-        let inner = Arc::new(MeetingInner {
+    pub(crate) async fn start(dependencies: MeetingDependencies) -> Result<Self> {
+        let MeetingDependencies {
             store,
-            local_endpoint_id,
             local_secret_key,
             main_endpoint,
             local_profile,
-            pals,
-            address_cache,
-            transfers: Some(transfers),
+            pal_directory,
             monitor,
+            task_supervisor,
+        } = dependencies;
+        if local_secret_key.public() != main_endpoint.id() {
+            bail!("meeting identity does not match the main endpoint");
+        }
+        let (events, _) = broadcast::channel(128);
+        let (shutdown, _) = watch::channel(false);
+        let inner = Arc::new(MeetingInner {
+            store,
+            local_secret_key,
+            main_endpoint,
+            local_profile,
+            pal_directory,
+            monitor,
+            task_supervisor,
+            shutdown,
             server: Mutex::new(None),
             lifecycle_lock: Mutex::new(()),
-            inactive_tickets: Mutex::new(HashMap::new()),
-            invite: Mutex::new(None),
-            waiters: Mutex::new(HashMap::new()),
+            outgoing_lifecycle_lock: Mutex::new(()),
+            reconcile_requested: Notify::new(),
+            inactive_tickets: StdMutex::new(HashMap::new()),
+            invites: Mutex::new(HashMap::new()),
+            request_changed: Notify::new(),
             decision_lock: Mutex::new(()),
-            outgoing_tasks: Mutex::new(Vec::new()),
+            outgoing_tasks: Mutex::new(HashMap::new()),
             events,
         });
 
-        reconcile(&inner).await?;
-        resume_outgoing(&inner).await?;
+        if let Err(error) = reconcile(&inner).await {
+            if let Err(cleanup_error) = shutdown_server(&inner).await {
+                inner
+                    .monitor
+                    .log(format!("meeting startup cleanup failed: {cleanup_error:#}"));
+            }
+            return Err(error);
+        }
+        if let Err(error) = resume_outgoing(&inner).await {
+            if let Err(cleanup_error) = shutdown_server(&inner).await {
+                inner
+                    .monitor
+                    .log(format!("meeting startup cleanup failed: {cleanup_error:#}"));
+            }
+            return Err(error);
+        }
 
         let maintenance_inner = inner.clone();
-        let maintenance = tokio::spawn(async move {
+        let mut shutdown = inner.shutdown.subscribe();
+        if !inner.task_supervisor.spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(MEETING_MAINTENANCE_INTERVAL) => {}
+                    _ = maintenance_inner.reconcile_requested.notified() => {}
+                }
                 if let Err(error) = reconcile(&maintenance_inner).await {
                     maintenance_inner.monitor.log(format!(
                         "meeting lifecycle reconciliation failed: {error:#}"
                     ));
                 }
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(RECONCILE_RETRY_DELAY) => {}
+                }
             }
-        });
+        }) {
+            if let Err(error) = shutdown_server(&inner).await {
+                inner
+                    .monitor
+                    .log(format!("meeting startup cleanup failed: {error:#}"));
+            }
+            bail!("task supervisor stopped during meeting startup");
+        }
 
-        Ok(Self {
-            inner,
-            maintenance: Mutex::new(Some(maintenance)),
-        })
+        Ok(Self { inner })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<MeetingEvent> {
         self.inner.events.subscribe()
     }
 
-    pub async fn create_ticket(
-        &self,
-        label: String,
-        uses: u64,
-        ttl: u64,
-    ) -> Result<(InviteTicket, String)> {
+    pub async fn create_ticket(&self, label: String, uses: u64, ttl: u64) -> Result<TicketSummary> {
         let label = label.trim().to_owned();
         if label.is_empty() {
             bail!("ticket label cannot be empty");
@@ -276,10 +335,12 @@ impl MeetingService {
             .ok_or_else(|| anyhow!("meeting ticket expiration overflow"))?;
 
         let _lifecycle_lock = self.inner.lifecycle_lock.lock().await;
-        let endpoint_addr = self
-            .ensure_server(true)
+        let endpoint_addr = ensure_server(&self.inner, true)
             .await?
             .ok_or_else(|| anyhow!("meeting endpoint did not reach a relay within 10 seconds"))?;
+        if *self.inner.shutdown.borrow() {
+            bail!("meeting service is shutting down");
+        }
         let relay = endpoint_addr
             .relay_urls()
             .next()
@@ -289,119 +350,45 @@ impl MeetingService {
         let mut secret = [0; 32];
         rand::rng().fill_bytes(&mut ticket_id);
         rand::rng().fill_bytes(&mut secret);
-        let ticket = InviteTicket {
-            v: TICKET_VERSION,
-            endpoint_id: endpoint_addr.id,
-            relay,
+        let stored_ticket = StoredTicket {
             ticket_id,
             secret,
+            relay_url: relay,
+            label,
+            created_at,
             expires_at,
+            uses_total: uses,
+            uses_consumed: 0,
+            closed: false,
         };
-        self.inner
-            .store
-            .create_ticket(StoredTicket {
-                ticket_id,
-                secret,
-                relay_url: ticket.relay.clone(),
-                label,
-                created_at,
-                expires_at,
-                uses_total: uses,
-                uses_consumed: 0,
-                closed: false,
-            })
-            .await?;
+        let summary = summarize_ticket(stored_ticket.clone(), Some(endpoint_addr.id), created_at)?;
+        self.inner.store.create_ticket(stored_ticket).await?;
         reconcile_locked(&self.inner).await?;
-        let link = ticket.encode_link()?;
-        Ok((ticket, link))
-    }
-
-    async fn ensure_server(&self, create_key: bool) -> Result<Option<EndpointAddr>> {
-        let mut server = self.inner.server.lock().await;
-        if let Some(server) = server.as_ref() {
-            let relay = server
-                .endpoint
-                .addr()
-                .relay_urls()
-                .next()
-                .cloned()
-                .ok_or_else(|| anyhow!("meeting endpoint has no home relay"))?;
-            return Ok(Some(
-                EndpointAddr::new(server.endpoint.id()).with_relay_url(relay),
-            ));
-        }
-
-        let persisted_key = if create_key {
-            let mut generated_key = [0; 32];
-            rand::rng().fill_bytes(&mut generated_key);
-            self.inner
-                .store
-                .get_or_create_meeting_key(generated_key)
-                .await?
-        } else {
-            self.inner
-                .store
-                .meeting_key()
-                .await?
-                .ok_or_else(|| anyhow!("meeting key is missing while requests need serving"))?
-        };
-        let key = SecretKey::from_bytes(&persisted_key);
-        let endpoint = Endpoint::builder(presets::N0)
-            .secret_key(key)
-            .clear_ip_transports()
-            .relay_mode(RelayMode::Default)
-            .bind()
-            .await
-            .context("failed to bind relay-only meeting endpoint")?;
-        if tokio::time::timeout(ENDPOINT_ONLINE_TIMEOUT, endpoint.online())
-            .await
-            .is_err()
-        {
-            endpoint.close().await;
-            self.inner
-                .monitor
-                .log("meeting endpoint did not reach a relay within 10 seconds; will retry later");
-            return Ok(None);
-        }
-        let relay = endpoint
-            .addr()
-            .relay_urls()
-            .next()
-            .cloned()
-            .ok_or_else(|| anyhow!("meeting endpoint is not connected to a relay"))?;
-        let addr = EndpointAddr::new(endpoint.id()).with_relay_url(relay);
-        let router = Router::builder(endpoint.clone())
-            .accept(
-                MEETING_ALPN,
-                MeetingProtocol {
-                    inner: self.inner.clone(),
-                },
-            )
-            .spawn();
-        *server = Some(MeetingServer { endpoint, router });
-        Ok(Some(addr))
+        Ok(summary)
     }
 
     pub async fn list_tickets(&self) -> Result<Vec<TicketSummary>> {
         let tickets = self.inner.store.list_tickets().await?;
         let endpoint_id = self
             .inner
-            .server
-            .lock()
-            .await
-            .as_ref()
-            .map(|server| server.endpoint.id());
+            .store
+            .meeting_key()
+            .await?
+            .map(|key| SecretKey::from_bytes(&key).public());
         let now = unix_now()?;
         let mut summaries = tickets
             .into_iter()
-            .filter(|ticket| {
-                ticket.expires_at > now
-                    && !ticket.closed
-                    && ticket.uses_consumed < ticket.uses_total
-            })
+            .filter(|ticket| ticket.is_openable(now))
             .map(|ticket| summarize_ticket(ticket, endpoint_id, now))
             .collect::<Result<Vec<_>>>()?;
-        summaries.extend(self.inner.inactive_tickets.lock().await.values().cloned());
+        summaries.extend(
+            self.inner
+                .inactive_tickets
+                .lock()
+                .map_err(|_| anyhow!("inactive ticket cache mutex poisoned"))?
+                .values()
+                .cloned(),
+        );
         summaries.sort_by(|left, right| {
             right
                 .created_at
@@ -415,7 +402,7 @@ impl MeetingService {
         let id = parse_id(ticket_id)?;
         let decision_lock = self.inner.decision_lock.lock().await;
         self.inner.store.cancel_ticket(id, unix_now()?).await?;
-        self.wake_request_waiters().await;
+        self.inner.request_changed.notify_waiters();
         drop(decision_lock);
         reconcile(&self.inner).await
     }
@@ -433,56 +420,26 @@ impl MeetingService {
 
     pub async fn accept(&self, request_id: &str) -> Result<()> {
         let id = parse_id(request_id)?;
-        let _decision_lock = self.inner.decision_lock.lock().await;
-        let request = self
-            .inner
-            .store
-            .get_request(id)
-            .await?
-            .ok_or_else(|| anyhow!("meeting request does not exist"))?;
-        if request.state == "accepted" {
-            return Ok(());
+        let outcome = {
+            let _decision_lock = self.inner.decision_lock.lock().await;
+            accept_locked(&self.inner, id).await
+        };
+        let reconcile_result = reconcile(&self.inner).await;
+        match outcome? {
+            AcceptOutcome::Accepted { profile, addr } => {
+                self.inner.pal_directory.add_pal(profile, addr).await?;
+            }
+            AcceptOutcome::AlreadyAccepted => {}
+            AcceptOutcome::Expired => {
+                reconcile_result?;
+                bail!("meeting request has expired");
+            }
+            AcceptOutcome::TicketUnavailable => {
+                reconcile_result?;
+                bail!("meeting ticket has no uses remaining");
+            }
         }
-        if request.state != "pending" {
-            bail!("meeting request is no longer pending");
-        }
-        let now = unix_now()?;
-        if now.saturating_sub(request.created_at) >= 24 * 60 * 60 {
-            emit_expired_requests(&self.inner, now).await?;
-            self.wake_request(id).await;
-            drop(_decision_lock);
-            reconcile(&self.inner).await?;
-            bail!("meeting request has expired");
-        }
-        let ticket = self
-            .inner
-            .store
-            .get_ticket(request.ticket_id)
-            .await?
-            .ok_or_else(|| anyhow!("meeting ticket does not exist"))?;
-        if ticket.closed || ticket.uses_consumed >= ticket.uses_total {
-            self.inner.store.decide_request(id, false, now).await?;
-            self.wake_request_waiters().await;
-            drop(_decision_lock);
-            reconcile(&self.inner).await?;
-            bail!("meeting ticket has no uses remaining");
-        }
-
-        self.add_pal(
-            request.invitee_profile.clone(),
-            request.invitee_main_addr.clone(),
-        )
-        .await?;
-        match self.inner.store.decide_request(id, true, now).await? {
-            DecisionResult::Decided | DecisionResult::AlreadyDecided => {}
-            DecisionResult::Unavailable => bail!("meeting ticket has no uses remaining"),
-        }
-        self.resume_downloads_from(request.invitee_main_addr.id)
-            .await;
-        self.wake_request(id).await;
-        self.wake_request_waiters().await;
-        drop(_decision_lock);
-        reconcile(&self.inner).await
+        reconcile_result
     }
 
     pub async fn decline(&self, request_id: &str) -> Result<()> {
@@ -492,62 +449,97 @@ impl MeetingService {
             .store
             .decide_request(id, false, unix_now()?)
             .await?;
-        self.wake_request(id).await;
+        self.inner.request_changed.notify_waiters();
         drop(decision_lock);
         reconcile(&self.inner).await
     }
 
-    pub async fn open_invite(&self, link: &str) -> Result<PalProfile> {
+    pub async fn open_invite(&self, link: &str) -> Result<OpenInvite> {
         let ticket = InviteTicket::decode_link(link)?;
         if ticket.expires_at <= unix_now()? {
             bail!("meeting invite has expired");
         }
-        let endpoint = create_dialer_endpoint().await?;
+        if *self.inner.shutdown.borrow() {
+            bail!("meeting service is shutting down");
+        }
+        let mut shutdown = self.inner.shutdown.subscribe();
+        let endpoint = tokio::select! {
+            _ = shutdown.changed() => bail!("meeting service is shutting down"),
+            result = create_dialer_endpoint(self.inner.shutdown.subscribe(), None) => result?,
+        };
         let addr = EndpointAddr::new(ticket.endpoint_id).with_relay_url(ticket.relay.clone());
         let mut request_id = [0; 16];
         rand::rng().fill_bytes(&mut request_id);
-        let result = async {
-            let connection = endpoint
-                .connect(addr, MEETING_ALPN)
+        let result = tokio::select! {
+            _ = shutdown.changed() => Err(anyhow!("meeting service is shutting down")),
+            result = async {
+                let connection = tokio::time::timeout(
+                    OUTGOING_CONNECT_TIMEOUT,
+                    endpoint.connect(addr, MEETING_ALPN),
+                )
                 .await
+                .map_err(|_| anyhow!("timed out connecting to the meeting endpoint"))?
                 .context("failed to connect to the meeting endpoint")?;
-            let (mut send, mut receive) = connection.open_bi().await?;
-            send_frame(
-                &mut send,
-                &Request::Open {
-                    ticket_id: ticket.ticket_id,
-                    secret: ticket.secret,
-                    request_id,
-                },
-            )
-            .await?;
-            send.finish()?;
-            let response = receive_frame(&mut receive).await?;
-            match response {
-                Response::Invite { profile } => {
-                    profile.validate()?;
-                    Ok(profile)
+                let (mut send, mut receive) = connection.open_bi().await?;
+                send_frame(
+                    &mut send,
+                    &Request::Open {
+                        ticket_id: ticket.ticket_id,
+                        secret: ticket.secret,
+                        request_id,
+                    },
+                )
+                .await?;
+                send.finish()?;
+                let response = receive_frame(&mut receive).await?;
+                match response {
+                    Response::Invite { profile } => {
+                        profile.validate()?;
+                        Ok(profile)
+                    }
+                    Response::Rejected => bail!("meeting invite was rejected"),
+                    _ => bail!("unexpected response to meeting invite"),
                 }
-                Response::Rejected => bail!("meeting invite was rejected"),
-                _ => bail!("unexpected response to meeting invite"),
+            } => result,
+        };
+        let _ = timeout(SERVER_SHUTDOWN_TIMEOUT, endpoint.close()).await;
+        let profile = result?;
+        let now = unix_now()?;
+        let mut invites = self.inner.invites.lock().await;
+        invites.retain(|_, invite| invite.ticket.expires_at > now);
+        if invites.len() >= MAX_PENDING_INVITES {
+            bail!("too many meeting invites are open");
+        }
+        let mut handle = [0; 16];
+        loop {
+            rand::rng().fill_bytes(&mut handle);
+            if !invites.contains_key(&handle) {
+                break;
             }
         }
-        .await;
-        endpoint.close().await;
-        let profile = result?;
-        *self.inner.invite.lock().await = Some(PendingInvite {
-            ticket,
-            profile: profile.clone(),
-        });
-        Ok(profile)
+        invites.insert(
+            handle,
+            PendingInvite {
+                ticket,
+                profile: profile.clone(),
+            },
+        );
+        Ok(OpenInvite {
+            handle: hex::encode(handle),
+            profile,
+        })
     }
 
-    pub async fn accept_invite(&self) -> Result<String> {
-        let mut pending_invite = self.inner.invite.lock().await;
-        let invite = pending_invite
-            .as_ref()
+    pub async fn accept_invite(&self, handle: &str) -> Result<String> {
+        if *self.inner.shutdown.borrow() {
+            bail!("meeting service is shutting down");
+        }
+        let invite_id = parse_id(handle)?;
+        let mut invites = self.inner.invites.lock().await;
+        let invite = invites
+            .get(&invite_id)
             .cloned()
-            .ok_or_else(|| anyhow!("there is no open invite to accept"))?;
+            .ok_or_else(|| anyhow!("meeting invite is no longer open"))?;
         let created_at = unix_now()?;
         let give_up_at = created_at
             .checked_add(OUTGOING_TTL)
@@ -562,84 +554,110 @@ impl MeetingService {
             give_up_at,
         };
         self.inner.store.save_outgoing_invite(row.clone()).await?;
-        pending_invite.take();
-        drop(pending_invite);
-        spawn_outgoing(&self.inner, row).await;
+        invites.remove(&invite_id);
+        drop(invites);
+        spawn_outgoing(&self.inner, row).await?;
         Ok(hex::encode(request_id))
     }
 
-    pub async fn decline_invite(&self) {
-        self.inner.invite.lock().await.take();
-    }
-
-    pub async fn shutdown(&self) -> Result<()> {
-        let mut errors = Vec::new();
-        if let Some(task) = self.maintenance.lock().await.take() {
-            task.abort();
-            if let Err(error) = task.await {
-                if !error.is_cancelled() {
-                    errors.push(format!("meeting maintenance task failed: {error}"));
-                }
-            }
-        }
-        let outgoing_tasks = {
-            let mut tasks = self.inner.outgoing_tasks.lock().await;
-            std::mem::take(&mut *tasks)
-        };
-        for task in outgoing_tasks {
-            task.abort();
-            if let Err(error) = task.await {
-                if !error.is_cancelled() {
-                    errors.push(format!("outgoing invite task failed: {error}"));
-                }
-            }
-        }
-        let _lifecycle_lock = self.inner.lifecycle_lock.lock().await;
-        if let Err(error) = shutdown_server(&self.inner).await {
-            errors.push(format!("failed to stop meeting endpoint: {error:#}"));
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            bail!("{}", errors.join("; "))
-        }
-    }
-
-    async fn add_pal(&self, profile: PalProfile, addr: EndpointAddr) -> Result<()> {
-        let endpoint_id = addr.id;
-        if endpoint_id == self.inner.local_endpoint_id {
-            bail!("cannot add your own endpoint as a Pal");
-        }
-        profile.validate()?;
-        self.inner.pals.write().await.upsert(Pal {
-            endpoint_id,
-            profile,
-        })?;
-        let now = unix_now()?;
+    pub async fn decline_invite(&self, handle: &str) -> Result<()> {
+        let invite_id = parse_id(handle)?;
         self.inner
-            .address_cache
-            .write()
+            .invites
+            .lock()
             .await
-            .merge_from_addr(&endpoint_id, &addr, now);
-        self.inner.address_cache.read().await.persist().await?;
+            .remove(&invite_id)
+            .ok_or_else(|| anyhow!("meeting invite is no longer open"))?;
         Ok(())
     }
 
-    async fn resume_downloads_from(&self, remote: EndpointId) {
-        if let Some(transfers) = &self.inner.transfers {
-            transfers.resume_downloads_from(remote).await;
-        }
+    pub async fn shutdown(&self) -> Result<()> {
+        self.inner.shutdown.send_replace(true);
+        shutdown_server(&self.inner).await
     }
 
-    async fn wake_request(&self, id: [u8; 16]) {
-        if let Some(waiter) = self.inner.waiters.lock().await.get(&id) {
-            waiter.notify_waiters();
+    pub async fn remove_peer(&self, remote: EndpointId) -> Result<()> {
+        let _outgoing_lifecycle_lock = self.inner.outgoing_lifecycle_lock.lock().await;
+        if let Some(server) = self.inner.server.lock().await.as_ref() {
+            server.protocol_guard.close_peer(remote);
         }
+        let mut tasks = self.inner.outgoing_tasks.lock().await;
+        let active = tasks
+            .iter()
+            .filter(|(_, (endpoint_id, _))| *endpoint_id == remote)
+            .map(|(request_id, _)| *request_id)
+            .collect::<Vec<_>>();
+        for request_id in active {
+            if let Some((_, cancel)) = tasks.remove(&request_id) {
+                cancel.send_replace(true);
+            }
+        }
+        drop(tasks);
+        let outgoing = self.inner.store.outgoing_invites().await?;
+        let canceled = outgoing
+            .into_iter()
+            .filter(|invite| {
+                InviteTicket::decode_link(&invite.ticket)
+                    .is_ok_and(|ticket| ticket.endpoint_id == remote)
+            })
+            .map(|invite| invite.request_id)
+            .collect::<Vec<_>>();
+        for request_id in canceled {
+            self.inner.store.delete_outgoing_invite(request_id).await?;
+        }
+        Ok(())
     }
+}
 
-    async fn wake_request_waiters(&self) {
-        for waiter in self.inner.waiters.lock().await.values() {
-            waiter.notify_waiters();
+enum AcceptOutcome {
+    Accepted {
+        profile: PalProfile,
+        addr: EndpointAddr,
+    },
+    AlreadyAccepted,
+    Expired,
+    TicketUnavailable,
+}
+
+async fn accept_locked(inner: &Arc<MeetingInner>, request_id: [u8; 16]) -> Result<AcceptOutcome> {
+    let request = inner
+        .store
+        .get_request(request_id)
+        .await?
+        .ok_or_else(|| anyhow!("meeting request does not exist"))?;
+    if request.state == "accepted" {
+        return Ok(AcceptOutcome::AlreadyAccepted);
+    }
+    if request.state != "pending" {
+        bail!("meeting request is no longer pending");
+    }
+    let now = unix_now()?;
+    if now.saturating_sub(request.created_at) >= MEETING_REQUEST_TTL_SECS {
+        emit_expired_requests(inner, now).await?;
+        inner.request_changed.notify_waiters();
+        return Ok(AcceptOutcome::Expired);
+    }
+    let ticket = inner
+        .store
+        .get_ticket(request.ticket_id)
+        .await?
+        .ok_or_else(|| anyhow!("meeting ticket does not exist"))?;
+    if !ticket.is_openable(now) {
+        inner.store.decide_request(request_id, false, now).await?;
+        inner.request_changed.notify_waiters();
+        return Ok(AcceptOutcome::TicketUnavailable);
+    }
+    match inner.store.decide_request(request_id, true, now).await? {
+        DecisionResult::Decided | DecisionResult::AlreadyDecided => {
+            inner.request_changed.notify_waiters();
+            Ok(AcceptOutcome::Accepted {
+                profile: request.invitee_profile,
+                addr: request.invitee_main_addr,
+            })
+        }
+        DecisionResult::Unavailable => {
+            inner.request_changed.notify_waiters();
+            Ok(AcceptOutcome::TicketUnavailable)
         }
     }
 }
@@ -660,7 +678,7 @@ impl std::fmt::Debug for MeetingProtocol {
 impl ProtocolHandler for MeetingProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let result = tokio::time::timeout(
-            Duration::from_secs(60),
+            MEETING_HANDLER_TIMEOUT,
             handle_connection(&self.inner, &connection),
         )
         .await;
@@ -670,11 +688,11 @@ impl ProtocolHandler for MeetingProtocol {
                 self.inner
                     .monitor
                     .log(format!("meeting request failed: {error:#}"));
-                connection.close(403u32.into(), b"meeting request failed");
+                connection.close(CLOSE_CODE_FORBIDDEN.into(), b"meeting request failed");
                 Ok(())
             }
             Err(_) => {
-                connection.close(0u32.into(), b"meeting request timed out");
+                connection.close(CLOSE_CODE_NORMAL.into(), b"meeting request timed out");
                 Ok(())
             }
         }
@@ -689,7 +707,7 @@ async fn handle_connection(inner: &Arc<MeetingInner>, connection: &Connection) -
             ticket_id, secret, ..
         } => {
             if let Some(ticket) = authenticated_ticket(inner, ticket_id, secret).await? {
-                if !ticket_is_openable(&ticket, unix_now()?) {
+                if !ticket.is_openable(unix_now()?) {
                     Response::Rejected
                 } else {
                     Response::Invite {
@@ -764,7 +782,7 @@ async fn submit_request(
     let Some(ticket) = authenticated_ticket(inner, ticket_id, secret).await? else {
         return Ok(Response::Rejected);
     };
-    if !ticket_is_openable(&ticket, unix_now()?) {
+    if !ticket.is_openable(unix_now()?) {
         return Ok(Response::Rejected);
     }
     let message = submit_signature_message(ticket_id, request_id);
@@ -809,56 +827,35 @@ async fn submit_request(
 
 async fn wait_for_decision(inner: &Arc<MeetingInner>, request: StoredRequest) -> Result<Response> {
     let request_id = request.request_id;
-    let waiter = {
-        let mut waiters = inner.waiters.lock().await;
-        waiters
-            .entry(request_id)
-            .or_insert_with(|| Arc::new(Notify::new()))
-            .clone()
-    };
-    let response = async {
-        let notified = waiter.notified();
+    let deadline = tokio::time::Instant::now() + SUBMIT_WAIT;
+    loop {
+        let notified = inner.request_changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         let latest = inner
             .store
             .get_request(request_id)
             .await?
-            .unwrap_or(request);
+            .ok_or_else(|| anyhow!("meeting request disappeared"))?;
         if latest.state != "pending" {
-            return decision_response(inner, latest).await;
+            return Ok(decision_response(inner, latest));
         }
-        if tokio::time::timeout(SUBMIT_WAIT, &mut notified)
+        if tokio::time::timeout_at(deadline, &mut notified)
             .await
             .is_err()
         {
             return Ok(Response::Pending);
         }
-        let latest = inner
-            .store
-            .get_request(latest.request_id)
-            .await?
-            .ok_or_else(|| anyhow!("meeting request disappeared"))?;
-        decision_response(inner, latest).await
     }
-    .await;
-    let mut waiters = inner.waiters.lock().await;
-    if waiters
-        .get(&request_id)
-        .is_some_and(|stored| Arc::ptr_eq(stored, &waiter) && Arc::strong_count(stored) == 2)
-    {
-        waiters.remove(&request_id);
-    }
-    response
 }
 
-async fn decision_response(inner: &Arc<MeetingInner>, request: StoredRequest) -> Result<Response> {
+fn decision_response(inner: &MeetingInner, request: StoredRequest) -> Response {
     match request.state.as_str() {
-        "accepted" => Ok(Response::Accepted {
+        "accepted" => Response::Accepted {
             main_addr: inner.main_endpoint.addr(),
-        }),
-        "declined" => Ok(Response::Declined),
-        _ => Ok(Response::Pending),
+        },
+        "declined" => Response::Declined,
+        _ => Response::Pending,
     }
 }
 
@@ -870,19 +867,25 @@ async fn authenticated_ticket(
     let ticket = inner.store.get_ticket(ticket_id).await?;
     match ticket {
         Some(ticket) if bool::from(ticket.secret.ct_eq(&secret)) => Ok(Some(ticket)),
-        Some(ticket) => {
-            let _ = ticket.secret.ct_eq(&secret);
-            Ok(None)
-        }
-        None => {
-            let _ = [0; 32].ct_eq(&secret);
-            Ok(None)
-        }
+        _ => Ok(None),
     }
 }
 
-fn ticket_is_openable(ticket: &StoredTicket, now: u64) -> bool {
-    !ticket.closed && ticket.expires_at > now && ticket.uses_consumed < ticket.uses_total
+impl StoredTicket {
+    fn is_openable(&self, now: u64) -> bool {
+        !self.closed && self.expires_at > now && self.uses_consumed < self.uses_total
+    }
+
+    fn to_invite(&self, endpoint_id: EndpointId) -> InviteTicket {
+        InviteTicket {
+            v: TICKET_VERSION,
+            endpoint_id,
+            relay: self.relay_url.clone(),
+            ticket_id: self.ticket_id,
+            secret: self.secret,
+            expires_at: self.expires_at,
+        }
+    }
 }
 
 fn summarize_ticket(
@@ -892,21 +895,11 @@ fn summarize_ticket(
 ) -> Result<TicketSummary> {
     let expired = ticket.expires_at <= now;
     let closed = ticket.closed || ticket.uses_consumed >= ticket.uses_total;
-    let link = if expired || closed {
+    let link = if !ticket.is_openable(now) {
         None
     } else {
         endpoint_id
-            .map(|endpoint_id| {
-                InviteTicket {
-                    v: TICKET_VERSION,
-                    endpoint_id,
-                    relay: ticket.relay_url.clone(),
-                    ticket_id: ticket.ticket_id,
-                    secret: ticket.secret,
-                    expires_at: ticket.expires_at,
-                }
-                .encode_link()
-            })
+            .map(|endpoint_id| ticket.to_invite(endpoint_id).encode_link())
             .transpose()?
     };
     Ok(TicketSummary {
@@ -923,7 +916,13 @@ fn summarize_ticket(
 }
 
 async fn reconcile(inner: &Arc<MeetingInner>) -> Result<()> {
-    let _lifecycle_lock = inner.lifecycle_lock.lock().await;
+    if *inner.shutdown.borrow() {
+        return Ok(());
+    }
+    let Ok(_lifecycle_lock) = inner.lifecycle_lock.try_lock() else {
+        inner.reconcile_requested.notify_one();
+        return Ok(());
+    };
     reconcile_locked(inner).await
 }
 
@@ -933,15 +932,8 @@ async fn reconcile_locked(inner: &Arc<MeetingInner>) -> Result<()> {
         let _decision_lock = inner.decision_lock.lock().await;
         emit_expired_requests(inner, now).await?;
     }
-    for waiter in inner.waiters.lock().await.values() {
-        waiter.notify_waiters();
-    }
     if inner.store.should_serve(now).await? {
-        let service = MeetingService {
-            inner: inner.clone(),
-            maintenance: Mutex::new(None),
-        };
-        let _ = service.ensure_server(false).await?;
+        let _ = ensure_server(inner, false).await?;
     } else {
         shutdown_server(inner).await?;
         inner.store.delete_meeting_key().await?;
@@ -950,52 +942,246 @@ async fn reconcile_locked(inner: &Arc<MeetingInner>) -> Result<()> {
 }
 
 async fn emit_expired_requests(inner: &Arc<MeetingInner>, now: u64) -> Result<()> {
-    for request_id in inner.store.cleanup(now).await? {
+    let expired_requests = inner.store.cleanup(now).await?;
+    for request_id in &expired_requests {
         let _ = inner.events.send(MeetingEvent::RequestExpired {
             request_id: hex::encode(request_id),
         });
+    }
+    if !expired_requests.is_empty() {
+        inner.request_changed.notify_waiters();
     }
     let inactive_tickets = inner.store.remove_inactive_tickets(now).await?;
     if !inactive_tickets.is_empty() {
         let summaries = inactive_tickets
             .into_iter()
-            .map(|ticket| summarize_ticket(ticket, None, now))
+            .map(|ticket| {
+                let ticket_id = ticket.ticket_id;
+                Ok((ticket_id, summarize_ticket(ticket, None, now)?))
+            })
             .collect::<Result<Vec<_>>>()?;
-        let mut cached = inner.inactive_tickets.lock().await;
-        for summary in summaries {
-            let ticket_id = parse_id(&summary.ticket_id)?;
+        let mut cached = inner
+            .inactive_tickets
+            .lock()
+            .map_err(|_| anyhow!("inactive ticket cache mutex poisoned"))?;
+        for (ticket_id, summary) in summaries {
             cached.insert(ticket_id, summary);
         }
     }
     Ok(())
 }
 
+async fn ensure_server(
+    inner: &Arc<MeetingInner>,
+    create_key: bool,
+) -> Result<Option<EndpointAddr>> {
+    if *inner.shutdown.borrow() {
+        bail!("meeting service is shutting down");
+    }
+    {
+        let server = inner.server.lock().await;
+        if let Some(server) = server.as_ref() {
+            return endpoint_relay_addr(&server.endpoint).map(Some);
+        }
+    }
+
+    let persisted_key = if create_key {
+        let mut generated_key = [0; 32];
+        rand::rng().fill_bytes(&mut generated_key);
+        inner.store.get_or_create_meeting_key(generated_key).await?
+    } else {
+        inner
+            .store
+            .meeting_key()
+            .await?
+            .ok_or_else(|| anyhow!("meeting key is missing while requests need serving"))?
+    };
+    let Some(endpoint) = bind_relay_endpoint(
+        SecretKey::from_bytes(&persisted_key),
+        Some(inner.shutdown.subscribe()),
+        None,
+    )
+    .await
+    .context("failed to bind relay-only meeting endpoint")?
+    else {
+        inner
+            .monitor
+            .log("meeting endpoint did not reach a relay within 10 seconds; will retry later");
+        return Ok(None);
+    };
+    if *inner.shutdown.borrow() {
+        let _ = timeout(SERVER_SHUTDOWN_TIMEOUT, endpoint.close()).await;
+        bail!("meeting service is shutting down");
+    }
+    let addr = match endpoint_relay_addr(&endpoint) {
+        Ok(addr) => addr,
+        Err(error) => {
+            endpoint.close().await;
+            return Err(error);
+        }
+    };
+    let (protocol, protocol_guard) = ProtocolGuard::new(
+        MeetingProtocol {
+            inner: inner.clone(),
+        },
+        inner.monitor.clone(),
+    );
+    let router = Router::builder(endpoint.clone())
+        .accept(MEETING_ALPN, protocol)
+        .spawn();
+
+    let mut server = inner.server.lock().await;
+    if *inner.shutdown.borrow() {
+        drop(server);
+        protocol_guard.stop();
+        let router_result = timeout(SERVER_SHUTDOWN_TIMEOUT, router.shutdown()).await;
+        let endpoint_result = timeout(SERVER_SHUTDOWN_TIMEOUT, endpoint.close()).await;
+        if router_result.is_err() || endpoint_result.is_err() {
+            inner
+                .monitor
+                .log("meeting endpoint cleanup exceeded its shutdown timeout");
+        }
+        bail!("meeting service is shutting down");
+    }
+    if let Some(existing) = server.as_ref() {
+        let existing_addr = endpoint_relay_addr(&existing.endpoint);
+        drop(server);
+        protocol_guard.stop();
+        let router_result = timeout(SERVER_SHUTDOWN_TIMEOUT, router.shutdown()).await;
+        let endpoint_result = timeout(SERVER_SHUTDOWN_TIMEOUT, endpoint.close()).await;
+        router_result
+            .map_err(|_| anyhow!("duplicate meeting endpoint shutdown timed out"))?
+            .context("failed to stop duplicate meeting endpoint")?;
+        endpoint_result.map_err(|_| anyhow!("duplicate meeting endpoint close timed out"))?;
+        return existing_addr.map(Some);
+    }
+    *server = Some(MeetingServer {
+        endpoint,
+        router,
+        protocol_guard,
+    });
+    Ok(Some(addr))
+}
+
+async fn bind_relay_endpoint(
+    secret_key: SecretKey,
+    mut shutdown: Option<watch::Receiver<bool>>,
+    mut peer_shutdown: Option<watch::Receiver<bool>>,
+) -> Result<Option<Endpoint>> {
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(secret_key)
+        .clear_ip_transports()
+        .relay_mode(RelayMode::Default)
+        .bind()
+        .await?;
+    let reached_relay = tokio::select! {
+        result = tokio::time::timeout(ENDPOINT_ONLINE_TIMEOUT, endpoint.online()) => result.is_ok(),
+        _ = wait_for_cancel(&mut shutdown) => false,
+        _ = wait_for_cancel(&mut peer_shutdown) => false,
+    };
+    if !reached_relay {
+        let _ = timeout(SERVER_SHUTDOWN_TIMEOUT, endpoint.close()).await;
+        return Ok(None);
+    }
+    Ok(Some(endpoint))
+}
+
+fn endpoint_relay_addr(endpoint: &Endpoint) -> Result<EndpointAddr> {
+    let relay = endpoint
+        .addr()
+        .relay_urls()
+        .next()
+        .cloned()
+        .ok_or_else(|| anyhow!("meeting endpoint has no home relay"))?;
+    Ok(EndpointAddr::new(endpoint.id()).with_relay_url(relay))
+}
+
 async fn shutdown_server(inner: &Arc<MeetingInner>) -> Result<()> {
     let server = inner.server.lock().await.take();
     if let Some(server) = server {
-        let result = server.router.shutdown().await;
-        server.endpoint.close().await;
-        result.context("failed to stop meeting endpoint")?;
+        server.protocol_guard.stop();
+        let router_result = timeout(SERVER_SHUTDOWN_TIMEOUT, server.router.shutdown()).await;
+        let endpoint_result = timeout(SERVER_SHUTDOWN_TIMEOUT, server.endpoint.close()).await;
+        let mut errors = Vec::new();
+        match router_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => errors.push(format!("failed to stop meeting endpoint: {error:#}")),
+            Err(_) => errors.push("meeting router shutdown timed out".to_owned()),
+        }
+        if endpoint_result.is_err() {
+            errors.push("meeting endpoint close timed out".to_owned());
+        }
+        if !errors.is_empty() {
+            bail!("{}", errors.join("; "));
+        }
     }
     Ok(())
 }
 
 async fn resume_outgoing(inner: &Arc<MeetingInner>) -> Result<()> {
     for invite in inner.store.outgoing_invites().await? {
-        spawn_outgoing(inner, invite).await;
+        spawn_outgoing(inner, invite).await?;
     }
     Ok(())
 }
 
-async fn spawn_outgoing(inner: &Arc<MeetingInner>, invite: OutgoingInvite) {
+async fn spawn_outgoing(inner: &Arc<MeetingInner>, invite: OutgoingInvite) -> Result<()> {
+    let _outgoing_lifecycle_lock = inner.outgoing_lifecycle_lock.lock().await;
+    if *inner.shutdown.borrow() {
+        bail!("meeting service is shutting down");
+    }
+    if !inner
+        .store
+        .outgoing_invites()
+        .await?
+        .iter()
+        .any(|pending| pending.request_id == invite.request_id)
+    {
+        return Ok(());
+    }
+    let ticket = match InviteTicket::decode_link(&invite.ticket) {
+        Ok(ticket) => ticket,
+        Err(error) => {
+            inner
+                .monitor
+                .log(format!("stored outgoing invite is invalid: {error:#}"));
+            return Ok(());
+        }
+    };
+    let (cancel, mut peer_shutdown) = watch::channel(false);
+    inner
+        .outgoing_tasks
+        .lock()
+        .await
+        .insert(invite.request_id, (ticket.endpoint_id, cancel));
     let task_inner = inner.clone();
-    let task = tokio::spawn(async move {
-        run_outgoing(&task_inner, invite).await;
-    });
-    inner.outgoing_tasks.lock().await.push(task);
+    let task_id = invite.request_id;
+    let task_supervisor = inner.task_supervisor.clone();
+    let task_peer_shutdown = peer_shutdown.clone();
+    let mut service_shutdown = inner.shutdown.subscribe();
+    if !task_supervisor.spawn(async move {
+        if *service_shutdown.borrow() || *peer_shutdown.borrow() {
+            task_inner.outgoing_tasks.lock().await.remove(&task_id);
+            return;
+        }
+        tokio::select! {
+            _ = service_shutdown.changed() => {}
+            _ = peer_shutdown.changed() => {}
+            _ = run_outgoing(&task_inner, invite, task_peer_shutdown) => {}
+        }
+        task_inner.outgoing_tasks.lock().await.remove(&task_id);
+    }) {
+        inner.outgoing_tasks.lock().await.remove(&task_id);
+        bail!("task supervisor stopped while starting an outgoing invite");
+    }
+    Ok(())
 }
 
-async fn run_outgoing(inner: &Arc<MeetingInner>, invite: OutgoingInvite) {
+async fn run_outgoing(
+    inner: &Arc<MeetingInner>,
+    invite: OutgoingInvite,
+    peer_shutdown: watch::Receiver<bool>,
+) {
     let ticket = match InviteTicket::decode_link(&invite.ticket) {
         Ok(ticket) => ticket,
         Err(error) => {
@@ -1021,7 +1207,9 @@ async fn run_outgoing(inner: &Arc<MeetingInner>, invite: OutgoingInvite) {
             return;
         }
         if endpoint.is_none() {
-            match create_dialer_endpoint().await {
+            match create_dialer_endpoint(inner.shutdown.subscribe(), Some(peer_shutdown.clone()))
+                .await
+            {
                 Ok(created) => endpoint = Some(created),
                 Err(error) => {
                     inner
@@ -1049,8 +1237,12 @@ async fn run_outgoing(inner: &Arc<MeetingInner>, invite: OutgoingInvite) {
                 }
             }
             Ok(Response::Accepted { main_addr }) => {
-                match add_pal_to_storage(inner, invite.issuer_profile.clone(), main_addr).await {
-                    Ok(()) => {
+                match inner
+                    .pal_directory
+                    .add_pal(invite.issuer_profile.clone(), main_addr)
+                    .await
+                {
+                    Ok(_) => {
                         let _ = send_ack(
                             endpoint.as_ref().expect("dialer endpoint was initialized"),
                             &ticket,
@@ -1102,16 +1294,16 @@ async fn submit_once(
 ) -> Result<Response> {
     let addr = EndpointAddr::new(ticket.endpoint_id).with_relay_url(ticket.relay.clone());
     let main_addr = inner.main_endpoint.addr();
-    if inner.local_secret_key.public() != main_addr.id {
-        bail!("main endpoint identity does not match the signing key");
-    }
     let signature = inner
         .local_secret_key
         .sign(&submit_signature_message(ticket.ticket_id, request_id));
-    let connection = endpoint
-        .connect(addr, MEETING_ALPN)
-        .await
-        .context("failed to connect to meeting endpoint")?;
+    let connection = timeout(
+        OUTGOING_CONNECT_TIMEOUT,
+        endpoint.connect(addr, MEETING_ALPN),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out connecting to meeting endpoint"))?
+    .context("failed to connect to meeting endpoint")?;
     let response = async {
         let (mut send, mut receive) = connection.open_bi().await?;
         send_frame(
@@ -1130,13 +1322,18 @@ async fn submit_once(
         receive_frame_with_timeout(&mut receive, SUBMIT_READ_TIMEOUT).await
     }
     .await;
-    connection.close(0u32.into(), b"meeting request complete");
+    connection.close(CLOSE_CODE_NORMAL.into(), b"meeting request complete");
     response
 }
 
 async fn send_ack(endpoint: &Endpoint, ticket: &InviteTicket, request_id: [u8; 16]) -> Result<()> {
     let addr = EndpointAddr::new(ticket.endpoint_id).with_relay_url(ticket.relay.clone());
-    let connection = endpoint.connect(addr, MEETING_ALPN).await?;
+    let connection = timeout(
+        OUTGOING_CONNECT_TIMEOUT,
+        endpoint.connect(addr, MEETING_ALPN),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out connecting to meeting endpoint"))??;
     let response = async {
         let (mut send, mut receive) = connection.open_bi().await?;
         send_frame(
@@ -1152,37 +1349,14 @@ async fn send_ack(endpoint: &Endpoint, ticket: &InviteTicket, request_id: [u8; 1
         receive_frame(&mut receive).await
     }
     .await;
-    connection.close(0u32.into(), b"meeting acknowledgement complete");
+    connection.close(
+        CLOSE_CODE_NORMAL.into(),
+        b"meeting acknowledgement complete",
+    );
     match response? {
         Response::Ok => Ok(()),
         _ => bail!("meeting acknowledgement was rejected"),
     }
-}
-
-async fn add_pal_to_storage(
-    inner: &MeetingInner,
-    profile: PalProfile,
-    addr: EndpointAddr,
-) -> Result<()> {
-    let endpoint_id = addr.id;
-    if endpoint_id == inner.local_endpoint_id {
-        bail!("cannot add your own endpoint as a Pal");
-    }
-    profile.validate()?;
-    inner.pals.write().await.upsert(Pal {
-        endpoint_id,
-        profile,
-    })?;
-    inner
-        .address_cache
-        .write()
-        .await
-        .merge_from_addr(&endpoint_id, &addr, unix_now()?);
-    inner.address_cache.read().await.persist().await?;
-    if let Some(transfers) = &inner.transfers {
-        transfers.resume_downloads_from(endpoint_id).await;
-    }
-    Ok(())
 }
 
 async fn finish_outgoing(inner: &MeetingInner, request_id: [u8; 16], outcome: &str) {
@@ -1205,33 +1379,30 @@ async fn sleep_backoff(index: &mut usize, backoffs: [u64; 6]) {
     tokio::time::sleep(Duration::from_secs(seconds)).await;
 }
 
-async fn create_dialer_endpoint() -> Result<Endpoint> {
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(SecretKey::generate())
-        .clear_ip_transports()
-        .relay_mode(RelayMode::Default)
-        .bind()
+async fn create_dialer_endpoint(
+    shutdown: watch::Receiver<bool>,
+    peer_shutdown: Option<watch::Receiver<bool>>,
+) -> Result<Endpoint> {
+    bind_relay_endpoint(SecretKey::generate(), Some(shutdown), peer_shutdown)
         .await
-        .context("failed to bind relay-only invite endpoint")?;
-    if tokio::time::timeout(ENDPOINT_ONLINE_TIMEOUT, endpoint.online())
-        .await
-        .is_err()
-    {
-        endpoint.close().await;
-        bail!("invite endpoint did not reach a relay within 10 seconds");
+        .context("failed to bind relay-only invite endpoint")?
+        .ok_or_else(|| anyhow!("invite endpoint did not reach a relay within 10 seconds"))
+}
+
+async fn wait_for_cancel(receiver: &mut Option<watch::Receiver<bool>>) {
+    let Some(receiver) = receiver else {
+        return std::future::pending().await;
+    };
+    if *receiver.borrow() {
+        return;
     }
-    Ok(endpoint)
+    let _ = receiver.changed().await;
 }
 
 async fn send_frame(send: &mut iroh::endpoint::SendStream, message: &impl Serialize) -> Result<()> {
-    let bytes = postcard::to_allocvec(message)?;
-    if bytes.is_empty() || bytes.len() > MAX_FRAME_LEN {
-        bail!("meeting message is too large");
-    }
-    let len = u32::try_from(bytes.len()).context("meeting message is too large")?;
-    send.write_all(&len.to_be_bytes()).await?;
-    send.write_all(&bytes).await?;
-    Ok(())
+    wire::send(send, message)
+        .await
+        .context("failed to send meeting message")
 }
 
 async fn receive_frame<T: for<'de> Deserialize<'de>>(
@@ -1245,15 +1416,9 @@ async fn receive_frame_with_timeout<T: for<'de> Deserialize<'de>>(
     timeout: Duration,
 ) -> Result<T> {
     tokio::time::timeout(timeout, async {
-        let mut length_bytes = [0; 4];
-        receive.read_exact(&mut length_bytes).await?;
-        let length = u32::from_be_bytes(length_bytes) as usize;
-        if length == 0 || length > MAX_FRAME_LEN {
-            bail!("invalid meeting message size");
-        }
-        let mut bytes = vec![0; length];
-        receive.read_exact(&mut bytes).await?;
-        Ok(postcard::from_bytes(&bytes)?)
+        wire::receive(receive)
+            .await
+            .context("failed to receive meeting message")
     })
     .await
     .map_err(|_| anyhow!("meeting protocol read timed out"))?
@@ -1283,48 +1448,6 @@ fn parse_id(text: &str) -> Result<[u8; 16]> {
     Ok(id)
 }
 
-fn base32_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut output = String::with_capacity((bytes.len() * 8).div_ceil(5));
-    let mut buffer = 0u16;
-    let mut bits = 0u8;
-    for byte in bytes {
-        buffer = (buffer << 8) | u16::from(*byte);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            output.push(ALPHABET[((buffer >> bits) & 31) as usize] as char);
-        }
-    }
-    if bits > 0 {
-        output.push(ALPHABET[((buffer << (5 - bits)) & 31) as usize] as char);
-    }
-    output
-}
-
-fn base32_decode(encoded: &str) -> Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(encoded.len() * 5 / 8);
-    let mut buffer = 0u16;
-    let mut bits = 0u8;
-    for byte in encoded.bytes() {
-        let value = match byte {
-            b'a'..=b'z' => byte - b'a',
-            b'2'..=b'7' => byte - b'2' + 26,
-            _ => bail!("invalid meeting ticket encoding"),
-        };
-        buffer = (buffer << 5) | u16::from(value);
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            output.push((buffer >> bits) as u8);
-        }
-    }
-    if bits > 0 && (buffer & ((1 << bits) - 1)) != 0 {
-        bail!("invalid meeting ticket padding");
-    }
-    Ok(output)
-}
-
 fn unix_now() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1335,8 +1458,13 @@ fn unix_now() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{address_cache::PeerAddressCache, pals::Pals};
+    use crate::{
+        address_cache::PeerAddressCache,
+        pals::{PalDirectory, Pals},
+        task_supervisor::TaskSupervisor,
+    };
     use std::path::PathBuf;
+    use tokio::sync::RwLock;
 
     fn test_paths() -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -1364,25 +1492,30 @@ mod tests {
         let cache = Arc::new(RwLock::new(
             PeerAddressCache::open(root.join("addresses.json")).unwrap(),
         ));
+        let local_endpoint_id = main_secret_key.public();
+        let pal_directory = PalDirectory::new(local_endpoint_id, pals, cache, Arc::new(|_| Ok(())));
+        let task_supervisor = Arc::new(TaskSupervisor::new());
+        let (shutdown, _) = watch::channel(false);
         let (events, _) = broadcast::channel(16);
         (
             Arc::new(MeetingInner {
                 store: MeetingStore::open_in_memory().await.unwrap(),
-                local_endpoint_id: endpoint.id(),
                 local_secret_key: main_secret_key,
                 main_endpoint: endpoint,
                 local_profile: profile,
-                pals,
-                address_cache: cache,
-                transfers: None,
+                pal_directory,
                 monitor: Monitor::default(),
+                task_supervisor,
+                shutdown,
                 server: Mutex::new(None),
                 lifecycle_lock: Mutex::new(()),
-                inactive_tickets: Mutex::new(HashMap::new()),
-                invite: Mutex::new(None),
-                waiters: Mutex::new(HashMap::new()),
+                outgoing_lifecycle_lock: Mutex::new(()),
+                reconcile_requested: Notify::new(),
+                inactive_tickets: StdMutex::new(HashMap::new()),
+                invites: Mutex::new(HashMap::new()),
+                request_changed: Notify::new(),
                 decision_lock: Mutex::new(()),
-                outgoing_tasks: Mutex::new(Vec::new()),
+                outgoing_tasks: Mutex::new(HashMap::new()),
                 events,
             }),
             root,
@@ -1406,9 +1539,7 @@ mod tests {
     async fn wait_until_request_is_registered(inner: &MeetingInner, id: [u8; 16]) {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if inner.store.get_request(id).await.unwrap().is_some()
-                    && inner.waiters.lock().await.contains_key(&id)
-                {
+                if inner.store.get_request(id).await.unwrap().is_some() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1416,6 +1547,85 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn listing_tickets_does_not_wait_for_the_server_mutex() {
+        let (inner, root) = test_inner().await;
+        let service = MeetingService {
+            inner: inner.clone(),
+        };
+        let _server_lock = inner.server.lock().await;
+        let tickets = tokio::time::timeout(Duration::from_millis(100), service.list_tickets())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tickets.is_empty());
+        drop(_server_lock);
+        inner.main_endpoint.close().await;
+        drop(service);
+        drop(inner);
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn declining_an_invite_only_removes_the_selected_handle() {
+        let (inner, root) = test_inner().await;
+        let service = MeetingService {
+            inner: inner.clone(),
+        };
+        let profile = inner.local_profile.clone();
+        let ticket = |id| InviteTicket {
+            v: TICKET_VERSION,
+            endpoint_id: inner.main_endpoint.id(),
+            relay: "https://relay.example".parse().unwrap(),
+            ticket_id: id,
+            secret: [id[0]; 32],
+            expires_at: u64::MAX,
+        };
+        inner.invites.lock().await.insert(
+            [1; 16],
+            PendingInvite {
+                ticket: ticket([1; 16]),
+                profile: profile.clone(),
+            },
+        );
+        inner.invites.lock().await.insert(
+            [2; 16],
+            PendingInvite {
+                ticket: ticket([2; 16]),
+                profile,
+            },
+        );
+
+        service.decline_invite(&hex::encode([1; 16])).await.unwrap();
+
+        let invites = inner.invites.lock().await;
+        assert!(!invites.contains_key(&[1; 16]));
+        assert!(invites.contains_key(&[2; 16]));
+        drop(invites);
+        inner.main_endpoint.close().await;
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_defers_instead_of_waiting_for_the_lifecycle_lock() {
+        let (inner, root) = test_inner().await;
+        let lifecycle_lock = inner.lifecycle_lock.lock().await;
+        tokio::time::timeout(Duration::from_millis(100), reconcile(&inner))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            inner.reconcile_requested.notified(),
+        )
+        .await
+        .unwrap();
+        drop(lifecycle_lock);
+        inner.main_endpoint.close().await;
+        drop(inner);
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 
     #[test]
@@ -1437,6 +1647,11 @@ mod tests {
         );
         assert_eq!(InviteTicket::decode_link(&link).unwrap(), ticket);
         assert!(InviteTicket::decode_link(&format!("{link}=")).is_err());
+        assert_eq!(
+            test_ticket(ticket.ticket_id, ticket.secret, ticket.expires_at)
+                .to_invite(ticket.endpoint_id),
+            ticket
+        );
     }
 
     #[test]
@@ -1497,8 +1712,6 @@ mod tests {
         assert!(summary.link.is_none());
     }
 
-
-
     #[test]
     fn pending_request_event_uses_the_ui_payload_names() {
         let value = serde_json::to_value(MeetingEvent::NewRequest {
@@ -1546,13 +1759,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(!ticket_is_openable(&expired, 2));
+        assert!(!expired.is_openable(2));
         let mut exhausted = authenticated_ticket(&inner, [5; 16], [6; 32])
             .await
             .unwrap()
             .unwrap();
         exhausted.uses_consumed = 1;
-        assert!(!ticket_is_openable(&exhausted, 2));
+        assert!(!exhausted.is_openable(2));
         inner.main_endpoint.close().await;
         drop(inner);
         let _ = tokio::fs::remove_dir_all(root).await;
@@ -1645,7 +1858,7 @@ mod tests {
                 send.finish().unwrap();
                 let response: Response = receive_frame(&mut receive).await.unwrap();
                 assert!(matches!(response, Response::Rejected));
-                connection.close(0u32.into(), b"test complete");
+                connection.close(CLOSE_CODE_NORMAL.into(), b"test complete");
             }
 
             let connection = client.connect(server.addr(), MEETING_ALPN).await.unwrap();
@@ -1663,7 +1876,7 @@ mod tests {
             send.finish().unwrap();
             let response: Response = receive_frame(&mut receive).await.unwrap();
             assert!(matches!(response, Response::Invite { .. }));
-            connection.close(0u32.into(), b"test complete");
+            connection.close(CLOSE_CODE_NORMAL.into(), b"test complete");
         }
         .await;
 
@@ -1701,7 +1914,7 @@ mod tests {
             let request_addr = addr.clone();
             let request_signature =
                 invitee_secret_key.sign(&submit_signature_message(ticket_id, request_id));
-            let request = tokio::spawn(async move {
+            let mut request = tokio::spawn(async move {
                 submit_request(
                     &request_inner,
                     ticket_id,
@@ -1714,14 +1927,23 @@ mod tests {
                 .await
             });
             wait_until_request_is_registered(&inner, request_id).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut request)
+                    .await
+                    .is_err()
+            );
+            inner.request_changed.notify_waiters();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut request)
+                    .await
+                    .is_err()
+            );
             inner
                 .store
                 .decide_request(request_id, accept, unix_now().unwrap())
                 .await
                 .unwrap();
-            let waiter = inner.waiters.lock().await.get(&request_id).unwrap().clone();
-            waiter.notify_waiters();
-            waiter.notify_one();
+            inner.request_changed.notify_waiters();
             let response = tokio::time::timeout(Duration::from_secs(2), request)
                 .await
                 .unwrap()
