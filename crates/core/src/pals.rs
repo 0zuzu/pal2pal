@@ -2,13 +2,18 @@ use std::{
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     path::PathBuf,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::EndpointId;
+use iroh::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, RwLock};
 
-use crate::identity;
+use crate::{
+    address_cache::{PeerAddressCache, unix_now},
+    identity,
+};
 
 const PALS_FILE_NAME: &str = "pals.json";
 const MAX_DISPLAY_NAME_LEN: usize = 32;
@@ -184,5 +189,139 @@ impl Pals {
             return Err(error).with_context(|| format!("failed to update {}", self.path.display()));
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PalDirectory {
+    local_endpoint_id: EndpointId,
+    pals: Arc<RwLock<Pals>>,
+    address_cache: Arc<RwLock<PeerAddressCache>>,
+    resume_downloads: Arc<dyn Fn(EndpointId) -> Result<()> + Send + Sync>,
+    changes: Arc<Mutex<()>>,
+}
+
+impl PalDirectory {
+    pub(crate) fn new(
+        local_endpoint_id: EndpointId,
+        pals: Arc<RwLock<Pals>>,
+        address_cache: Arc<RwLock<PeerAddressCache>>,
+        resume_downloads: Arc<dyn Fn(EndpointId) -> Result<()> + Send + Sync>,
+    ) -> Self {
+        Self {
+            local_endpoint_id,
+            pals,
+            address_cache,
+            resume_downloads,
+            changes: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub(crate) async fn add_pal(
+        &self,
+        profile: PalProfile,
+        addr: EndpointAddr,
+    ) -> Result<EndpointId> {
+        let _changes = self.changes.lock().await;
+        let endpoint_id = addr.id;
+        if endpoint_id == self.local_endpoint_id {
+            bail!("cannot add your own endpoint as a Pal");
+        }
+        profile.validate()?;
+        self.address_cache
+            .write()
+            .await
+            .merge_from_addr(&endpoint_id, &addr, unix_now()?);
+        self.address_cache
+            .read()
+            .await
+            .persist()
+            .await
+            .context("Pal address cache could not be persisted")?;
+        self.pals.write().await.upsert(Pal {
+            endpoint_id,
+            profile,
+        })?;
+        (self.resume_downloads)(endpoint_id)
+            .map_err(|error| error.context("failed to resume downloads from the new Pal"))?;
+        Ok(endpoint_id)
+    }
+
+    pub(crate) async fn remove_pal(&self, endpoint_id: EndpointId) -> Result<bool> {
+        let _changes = self.changes.lock().await;
+        let removed = self.pals.write().await.remove(&endpoint_id)?;
+        if removed {
+            self.address_cache.write().await.remove(&endpoint_id);
+            self.address_cache
+                .read()
+                .await
+                .persist()
+                .await
+                .context("Pal was removed but its cached addresses could not be cleared")?;
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address_cache::PeerAddressCache;
+    use iroh::SecretKey;
+    use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn pal_directory_persists_address_changes_and_runs_resume_hook() {
+        let root = std::env::temp_dir().join(format!(
+            "pal2pal-directory-test-{}-{}",
+            std::process::id(),
+            SecretKey::generate().public()
+        ));
+        let local = SecretKey::generate().public();
+        let remote = SecretKey::generate().public();
+        let pals = Arc::new(RwLock::new(Pals::open(root.join("pals.json")).unwrap()));
+        let cache = Arc::new(RwLock::new(
+            PeerAddressCache::open(root.join("addresses.json")).unwrap(),
+        ));
+        let resumed = Arc::new(StdMutex::new(Vec::new()));
+        let resumed_hook = resumed.clone();
+        let directory = PalDirectory::new(
+            local,
+            pals.clone(),
+            cache.clone(),
+            Arc::new(move |endpoint_id| {
+                resumed_hook.lock().unwrap().push(endpoint_id);
+                Ok(())
+            }),
+        );
+        let profile = PalProfile {
+            display_name: "Remote".to_owned(),
+            about_me: "A test Pal".to_owned(),
+            created_at: 1,
+        };
+        let addr =
+            EndpointAddr::new(remote).with_relay_url("https://relay.example".parse().unwrap());
+
+        assert_eq!(directory.add_pal(profile, addr).await.unwrap(), remote);
+        assert!(pals.read().await.contains(&remote));
+        assert!(
+            cache
+                .read()
+                .await
+                .get(&remote, unix_now().unwrap())
+                .is_some()
+        );
+        assert_eq!(*resumed.lock().unwrap(), vec![remote]);
+
+        assert!(directory.remove_pal(remote).await.unwrap());
+        assert!(!pals.read().await.contains(&remote));
+        assert!(
+            cache
+                .read()
+                .await
+                .get(&remote, unix_now().unwrap())
+                .is_none()
+        );
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 }

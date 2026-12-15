@@ -74,8 +74,8 @@ use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::AsyncWriteExt,
+    sync::watch,
     sync::{Mutex as AsyncMutex, RwLock},
-    task::AbortHandle,
 };
 
 use crate::{
@@ -84,9 +84,23 @@ use crate::{
     monitor::Monitor,
     offers::{Offer, OfferRegistry, OutgoingOffer, new_offer_id, offer_tag},
     pals::Pals,
+    protocol_guard::is_peer_authorization_rejection,
+    task_supervisor::TaskSupervisor,
 };
 
 pub use crate::offers::{OfferId, OfferTicket, short_id, short_id as short_offer_id};
+
+pub(crate) struct TransferStartOptions<'a> {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) pals: Arc<RwLock<Pals>>,
+    pub(crate) address_cache: Arc<RwLock<PeerAddressCache>>,
+    pub(crate) monitor: Monitor,
+    pub(crate) store_dir: &'a Path,
+    pub(crate) configured_download_dir: Option<&'a Path>,
+    pub(crate) auto_reinstate_offers: bool,
+    pub(crate) auto_resume_downloads: bool,
+    pub(crate) task_supervisor: Arc<TaskSupervisor>,
+}
 
 /// How long to wait for the sender before giving up on connecting.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -225,8 +239,6 @@ pub struct DownloadInfo {
     pub speed_bytes_per_sec: u64,
     pub path_kind: PathKind,
     pub rtt: Option<Duration>,
-    /// Lets `shutdown` stop the background task.
-    abort: Option<AbortHandle>,
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +251,8 @@ pub struct TransferService {
     pals: Arc<RwLock<Pals>>,
     address_cache: Arc<RwLock<PeerAddressCache>>,
     monitor: Monitor,
+    task_supervisor: Arc<TaskSupervisor>,
+    shutdown: watch::Sender<bool>,
     store: FsStore,
     /// The blobs protocol handler wrapped with our relay policy and refusal reporting.
     protocol: TransferProtocol,
@@ -254,6 +268,7 @@ pub struct TransferService {
     pending_downloads: AsyncMutex<HashMap<DownloadKey, PersistedDownload>>,
     /// Every download since the app started, by transfer id.
     downloads: Mutex<BTreeMap<u64, DownloadInfo>>,
+    outgoing_connections: Connections,
     next_transfer_id: AtomicU64,
 }
 
@@ -430,6 +445,34 @@ impl TransferService {
         auto_reinstate_offers: bool,
         auto_resume_downloads: bool,
     ) -> Result<Arc<Self>> {
+        Self::start_with_download_dir_and_supervisor(TransferStartOptions {
+            endpoint,
+            pals,
+            address_cache,
+            monitor,
+            store_dir,
+            configured_download_dir,
+            auto_reinstate_offers,
+            auto_resume_downloads,
+            task_supervisor: Arc::new(TaskSupervisor::new()),
+        })
+        .await
+    }
+
+    pub(crate) async fn start_with_download_dir_and_supervisor(
+        options: TransferStartOptions<'_>,
+    ) -> Result<Arc<Self>> {
+        let TransferStartOptions {
+            endpoint,
+            pals,
+            address_cache,
+            monitor,
+            store_dir,
+            configured_download_dir,
+            auto_reinstate_offers,
+            auto_resume_downloads,
+            task_supervisor,
+        } = options;
         tokio::fs::create_dir_all(store_dir)
             .await
             .with_context(|| format!("cannot create {}", store_dir.display()))?;
@@ -506,12 +549,15 @@ impl TransferService {
         };
 
         let connections: Connections = Arc::default();
+        let outgoing_connections: Connections = Arc::default();
+        let (shutdown, _) = watch::channel(false);
         let blobs = BlobsProtocol::new(
             &store,
             Some(offer_gate(
                 offers.clone(),
                 connections.clone(),
                 monitor.clone(),
+                task_supervisor.clone(),
             )),
         );
         let protocol = TransferProtocol {
@@ -526,6 +572,8 @@ impl TransferService {
             pals,
             address_cache,
             monitor,
+            task_supervisor,
+            shutdown,
             store,
             protocol,
             download_dir,
@@ -536,6 +584,7 @@ impl TransferService {
             download_manifest_path,
             pending_downloads: AsyncMutex::new(pending_downloads),
             downloads: Mutex::new(BTreeMap::new()),
+            outgoing_connections,
             next_transfer_id: AtomicU64::new(1),
         });
         if auto_resume_downloads {
@@ -556,16 +605,15 @@ impl TransferService {
 
     /// Stops running downloads (called on app shutdown, before the Router closes the store).
     pub fn shutdown(&self) {
+        self.shutdown.send_replace(true);
         for download in lock(&self.downloads).values_mut() {
-            if let Some(abort) = download.abort.take() {
-                abort.abort();
-            }
-            // An aborted task can't update its own state, so do it here. Run `get` again
-            // with the same ticket to resume.
             if download.state.is_active() {
                 download.state = DownloadState::Failed("stopped".to_owned());
+                download.speed_bytes_per_sec = 0;
             }
         }
+        close_connections(&self.outgoing_connections, None);
+        close_connections(&self.protocol.connections, None);
     }
 
     pub fn remove_peer(&self, remote: EndpointId) {
@@ -573,22 +621,13 @@ impl TransferService {
             .values_mut()
             .filter(|download| download.from == remote && download.state.is_active())
         {
-            if let Some(abort) = download.abort.take() {
-                abort.abort();
-            }
             download.state =
                 DownloadState::Failed("the sender is no longer an authorized Pal".to_owned());
             download.speed_bytes_per_sec = 0;
         }
 
-        let connections = lock(&self.protocol.connections)
-            .values()
-            .filter(|connection| connection.remote_id() == remote)
-            .cloned()
-            .collect::<Vec<_>>();
-        for connection in connections {
-            connection.close(403u32.into(), b"Pal authorization was removed");
-        }
+        close_connections(&self.outgoing_connections, Some(remote));
+        close_connections(&self.protocol.connections, Some(remote));
     }
 
     // -----------------------------------------------------------------------
@@ -867,7 +906,6 @@ impl TransferService {
                     speed_bytes_per_sec: 0,
                     path_kind: PathKind::Unknown,
                     rtt: None,
-                    abort: None,
                 },
             );
         }
@@ -879,15 +917,20 @@ impl TransferService {
             },
             dest: dest.clone(),
         };
+        let key = DownloadKey::from(&persisted);
         if let Err(error) = self.persist_pending_download(persisted).await {
             lock(&self.downloads).remove(&id);
             return Err(error);
         }
 
         let service = self.clone();
-        let task = tokio::spawn(async move { service.run_download(id).await });
-        if let Some(download) = lock(&self.downloads).get_mut(&id) {
-            download.abort = Some(task.abort_handle());
+        if !self
+            .task_supervisor
+            .spawn(async move { service.run_download(id).await })
+        {
+            lock(&self.downloads).remove(&id);
+            self.forget_pending_download(key).await?;
+            bail!("transfer service is shutting down");
         }
         Ok(id)
     }
@@ -913,6 +956,11 @@ impl TransferService {
             match self.download(&info).await {
                 Ok(path) => break Ok(path),
                 Err(DownloadFailure::Permanent(error)) => break Err(error),
+                Err(DownloadFailure::Retryable(error))
+                    if is_peer_authorization_rejection(&error) =>
+                {
+                    break Err(error.context("the sender rejected this Pal's authorization"));
+                }
                 Err(DownloadFailure::Retryable(error)) => {
                     if !self.pals.read().await.contains(&info.from) {
                         break Err(error.context("the sender is no longer an authorized Pal"));
@@ -928,7 +976,11 @@ impl TransferService {
                     let seconds = DOWNLOAD_RETRY_BACKOFF_SECS
                         [backoff_index.min(DOWNLOAD_RETRY_BACKOFF_SECS.len() - 1)];
                     backoff_index = backoff_index.saturating_add(1);
-                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    let mut shutdown = self.shutdown.subscribe();
+                    tokio::select! {
+                        _ = shutdown.changed() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+                    }
                 }
             }
         };
@@ -1063,6 +1115,14 @@ impl TransferService {
                 .dial(info.from)
                 .await
                 .map_err(DownloadFailure::Retryable)?;
+            let _registration = self.track_outgoing_connection(&connection);
+            if !lock(&self.downloads)
+                .get(&info.id)
+                .is_some_and(|download| download.state.is_active())
+            {
+                connection.close(403u32.into(), b"transfer is no longer active");
+                return Err(anyhow!("transfer is no longer active").into());
+            }
 
             // Big files must not go over a relay. iroh often starts on a relay and switches
             // to a direct path a moment later, so give it time before deciding.
@@ -1225,15 +1285,34 @@ impl TransferService {
             .ok_or_else(|| anyhow!("the sender is no longer an authorized Pal"))?;
         let addr = PalAddressBuilder::build(&pal, &*self.address_cache.read().await, unix_now()?);
         let connecting = self.endpoint.connect(addr, iroh_blobs::ALPN);
-        tokio::time::timeout(CONNECT_TIMEOUT, connecting)
-            .await
-            .map_err(|_| anyhow!("timed out connecting to the sender (are they online?)"))?
-            .context("could not connect to the sender")
+        let mut shutdown = self.shutdown.subscribe();
+        let connection = tokio::select! {
+            _ = shutdown.changed() => bail!("transfer service is shutting down"),
+            result = tokio::time::timeout(CONNECT_TIMEOUT, connecting) => {
+                result
+                    .map_err(|_| anyhow!("timed out connecting to the sender (are they online?)"))?
+                    .context("could not connect to the sender")?
+            }
+        };
+        if !self.pals.read().await.contains(&remote) || *self.shutdown.borrow() {
+            connection.close(403u32.into(), b"Pal authorization is no longer active");
+            bail!("the sender is no longer an authorized Pal");
+        }
+        Ok(connection)
     }
 
     fn update_download(&self, id: u64, change: impl FnOnce(&mut DownloadInfo)) {
         if let Some(download) = lock(&self.downloads).get_mut(&id) {
             change(download);
+        }
+    }
+
+    fn track_outgoing_connection(&self, connection: &Connection) -> ConnectionRegistration {
+        let id = connection.stable_id() as u64;
+        lock(&self.outgoing_connections).insert(id, connection.clone());
+        ConnectionRegistration {
+            id,
+            connections: self.outgoing_connections.clone(),
         }
     }
 }
@@ -1292,7 +1371,10 @@ async fn wait_for_direct(connection: &Connection, grace: Duration) -> bool {
         if tokio::time::Instant::now() >= deadline {
             return false;
         }
-        tokio::time::sleep(PATH_POLL).await;
+        tokio::select! {
+            _ = connection.closed() => return false,
+            _ = tokio::time::sleep(PATH_POLL) => {}
+        }
     }
 }
 
@@ -1433,9 +1515,39 @@ async fn judge_request(
 /// path and to close it with a reason.
 type Connections = Arc<Mutex<HashMap<u64, Connection>>>;
 
+struct ConnectionRegistration {
+    id: u64,
+    connections: Connections,
+}
+
+impl Drop for ConnectionRegistration {
+    fn drop(&mut self) {
+        lock(&self.connections).remove(&self.id);
+    }
+}
+
+fn close_connections(connections: &Connections, remote: Option<EndpointId>) {
+    let active = lock(connections)
+        .values()
+        .filter(|connection| remote.is_none_or(|remote| connection.remote_id() == remote))
+        .cloned()
+        .collect::<Vec<_>>();
+    for connection in active {
+        match remote {
+            Some(_) => connection.close(403u32.into(), b"Pal authorization was removed"),
+            None => connection.close(0u32.into(), b"application is shutting down"),
+        }
+    }
+}
+
 /// Decides, for every incoming request, whether it may be served. Runs for the whole life
 /// of the app. Refusals close the connection with a code and a reason.
-fn offer_gate(offers: OfferRegistry, connections: Connections, monitor: Monitor) -> EventSender {
+fn offer_gate(
+    offers: OfferRegistry,
+    connections: Connections,
+    monitor: Monitor,
+    task_supervisor: Arc<TaskSupervisor>,
+) -> EventSender {
     let mask = EventMask {
         // Ask us about every get request.
         get: RequestMode::Intercept,
@@ -1445,24 +1557,47 @@ fn offer_gate(offers: OfferRegistry, connections: Connections, monitor: Monitor)
         ..EventMask::DEFAULT
     };
     let (events, mut requests) = EventSender::channel(32, mask);
-    tokio::spawn(async move {
-        while let Some(message) = requests.recv().await {
+    let gate_supervisor = task_supervisor.clone();
+    let startup_monitor = monitor.clone();
+    let mut shutdown = task_supervisor.subscribe();
+    if !task_supervisor.spawn(async move {
+        loop {
+            let message = tokio::select! {
+                _ = shutdown.changed() => break,
+                message = requests.recv() => match message {
+                    Some(message) => message,
+                    None => break,
+                },
+            };
             let ProviderMessage::GetRequestReceived(request) = message else {
                 continue;
             };
             let (offers, connections, monitor) =
                 (offers.clone(), connections.clone(), monitor.clone());
+            let request_monitor = monitor.clone();
+            let mut request_shutdown = gate_supervisor.subscribe();
+            let request_supervisor = gate_supervisor.clone();
             // Each request is judged in its own task: waiting for a direct path can take
             // seconds and must not hold up other requests.
-            tokio::spawn(async move {
+            if !gate_supervisor.spawn(async move {
                 let connection = lock(&connections).get(&request.connection_id).cloned();
                 let hash = request.request.hash;
                 let is_blob = request.request.ranges.is_blob();
-                match judge_request(&offers, connection.as_ref(), hash, is_blob).await {
+                let result = tokio::select! {
+                    _ = request_shutdown.changed() => return,
+                    result = judge_request(&offers, connection.as_ref(), hash, is_blob) => result,
+                };
+                match result {
                     Ok(watch) => {
                         request.tx.send(Ok(())).await.ok();
                         if let (Some((name, size)), Some(connection)) = (watch, connection) {
-                            tokio::spawn(relay_guard(connection, name, size, monitor));
+                            let relay_connection = connection.clone();
+                            if !request_supervisor
+                                .spawn(relay_guard(connection, name, size, monitor))
+                            {
+                                relay_connection
+                                    .close(0u32.into(), b"application is shutting down");
+                            }
                         }
                     }
                     Err(refusal) => {
@@ -1486,9 +1621,13 @@ fn offer_gate(offers: OfferRegistry, connections: Connections, monitor: Monitor)
                         request.tx.send(Err(AbortReason::Permission)).await.ok();
                     }
                 }
-            });
+            }) {
+                request_monitor.log("skipped transfer request: app is shutting down");
+            }
         }
-    });
+    }) {
+        startup_monitor.log("skipped transfer offer gate: app is shutting down");
+    }
     events
 }
 

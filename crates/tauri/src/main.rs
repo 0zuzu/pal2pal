@@ -1,6 +1,9 @@
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -10,7 +13,7 @@ use pal2pal_core::{
     chat::ChatMessage,
     config::Config,
     identity,
-    meeting::{PendingRequestSummary, TicketSummary},
+    meeting::{OpenInvite, PendingRequestSummary, TicketSummary},
     monitor::Monitor,
     pals::Pal,
     transfer::{DownloadState, OfferTicket, PathKind},
@@ -19,9 +22,13 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 
+const TAURI_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+
 #[derive(Default)]
 struct AppState {
     core: Mutex<Option<Arc<Core>>>,
+    shutdown_started: AtomicBool,
+    shutdown_complete: AtomicBool,
 }
 
 #[derive(Serialize)]
@@ -76,6 +83,9 @@ async fn start_core(
 ) -> Result<String, String> {
     let mut core_state = state.core.lock().await;
     if core_state.is_none() {
+        if state.shutdown_started.load(Ordering::Acquire) {
+            return Err("application is shutting down".to_owned());
+        }
         let monitor = Monitor::default();
         let mut events = monitor.subscribe();
         let core = Arc::new(
@@ -83,6 +93,10 @@ async fn start_core(
                 .await
                 .map_err(|error| format!("{error:#}"))?,
         );
+        if state.shutdown_started.load(Ordering::Acquire) {
+            *core_state = Some(core);
+            return Err("application is shutting down".to_owned());
+        }
         let mut chat_events = core.chat.subscribe();
         let mut meeting_events = core.meeting.subscribe();
         let monitor_app = app.clone();
@@ -170,7 +184,7 @@ async fn create_invite_ticket(
     label: String,
     uses: u64,
     ttl: u64,
-) -> Result<String, String> {
+) -> Result<TicketSummary, String> {
     let core = running_core(&state).await?;
     core.meeting
         .create_ticket(label, uses, ttl)
@@ -232,10 +246,7 @@ async fn decline_meeting_request(
 }
 
 #[tauri::command]
-async fn open_invite(
-    state: State<'_, AppState>,
-    ticket: String,
-) -> Result<pal2pal_core::pals::PalProfile, String> {
+async fn open_invite(state: State<'_, AppState>, ticket: String) -> Result<OpenInvite, String> {
     let core = running_core(&state).await?;
     core.meeting
         .open_invite(&ticket)
@@ -244,19 +255,21 @@ async fn open_invite(
 }
 
 #[tauri::command]
-async fn accept_invite(state: State<'_, AppState>) -> Result<String, String> {
+async fn accept_invite(state: State<'_, AppState>, handle: String) -> Result<String, String> {
     let core = running_core(&state).await?;
     core.meeting
-        .accept_invite()
+        .accept_invite(&handle)
         .await
         .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
-async fn decline_invite(state: State<'_, AppState>) -> Result<(), String> {
+async fn decline_invite(state: State<'_, AppState>, handle: String) -> Result<(), String> {
     let core = running_core(&state).await?;
-    core.meeting.decline_invite().await;
-    Ok(())
+    core.meeting
+        .decline_invite(&handle)
+        .await
+        .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -456,13 +469,43 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to build Pal2Pal");
     app.run(|app_handle, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
             let state = app_handle.state::<AppState>();
-            let core = tauri::async_runtime::block_on(async { state.core.lock().await.take() });
-            if let Some(core) = core {
-                if let Err(error) = tauri::async_runtime::block_on(core.shutdown()) {
-                    eprintln!("failed to shut down Pal2Pal core: {error:#}");
-                }
+            if state.shutdown_complete.load(Ordering::Acquire) {
+                return;
+            }
+            api.prevent_exit();
+            if state
+                .shutdown_started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let app_handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app_handle.state::<AppState>();
+                    let deadline = tokio::time::Instant::now() + TAURI_SHUTDOWN_TIMEOUT;
+                    match tokio::time::timeout_at(deadline, async {
+                        let core = state.core.lock().await.take();
+                        if let Some(core) = core {
+                            core.shutdown()
+                                .await
+                                .map_err(|error| format!("{error:#}"))?;
+                        }
+                        Ok::<(), String>(())
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            eprintln!("failed to shut down Pal2Pal core: {error}");
+                        }
+                        Err(_) => {
+                            eprintln!("Pal2Pal shutdown exceeded its deadline");
+                        }
+                    }
+                    state.shutdown_complete.store(true, Ordering::Release);
+                    app_handle.exit(0);
+                });
             }
         }
     });

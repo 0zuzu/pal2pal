@@ -4100,6 +4100,7 @@ dependencies = [
  "iroh-blobs",
  "iroh-mdns-address-lookup",
  "iroh-ping",
+ "iroh-tickets",
  "keyring",
  "libsqlite3-sys",
  "n0-future",

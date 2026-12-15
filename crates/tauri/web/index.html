@@ -68,7 +68,7 @@
         <h2>Join an invite</h2>
         <form id="open-invite-form">
           <label class="field" for="invite-ticket">Invite ticket
-            <textarea id="invite-ticket" rows="3" required></textarea>
+            <textarea id="invite-ticket" rows="2" required></textarea>
           </label>
           <button type="submit">View invite</button>
         </form>
@@ -164,6 +164,8 @@
       const meetingRequestList = document.querySelector("#meeting-request-list");
       const monitorLines = [];
       let selectedPeer = "";
+      let currentInviteHandle = null;
+      let inviteOpenSequence = 0;
       let transferPollingStarted = false;
       let transferRefreshInProgress = false;
       let offerRefreshInProgress = false;
@@ -312,12 +314,12 @@
         expiry.textContent = `Expires: ${new Date(ticket.expiresAt * 1000).toLocaleString()}`;
         card.append(expiry);
         if (ticket.ticket) {
-          const inviteTicket = document.createElement("textarea");
-          inviteTicket.rows = 3;
-          inviteTicket.readOnly = true;
-          inviteTicket.setAttribute("aria-label", `Invite ticket for ${ticket.label}`);
-          inviteTicket.value = ticket.ticket;
-          card.append(inviteTicket);
+          const value = document.createElement("textarea");
+          value.rows = 2;
+          value.readOnly = true;
+          value.setAttribute("aria-label", `Invite ticket for ${ticket.label}`);
+          value.value = ticket.ticket;
+          card.append(value);
         }
         const revoke = document.createElement("button");
         revoke.type = "button";
@@ -518,7 +520,8 @@
         const label = document.querySelector("#ticket-label").value.trim();
         const ttl = document.querySelector("#ticket-ttl").valueAsNumber * 60;
         try {
-          await invoke("create_invite_ticket", { label, uses, ttl });
+          const ticket = await invoke("create_invite_ticket", { label, uses, ttl });
+          if (!ticket.ticket) throw new Error("The new invite ticket is unavailable.");
           await refreshTickets();
           setStatus(`Invite ticket ready for ${label}. Share it with your invitee.`);
         } catch (error) {
@@ -529,20 +532,32 @@
       document.querySelector("#open-invite-form").addEventListener("submit", async (event) => {
         event.preventDefault();
         const ticket = document.querySelector("#invite-ticket").value.trim();
+        const sequence = ++inviteOpenSequence;
+        currentInviteHandle = null;
+        document.querySelector("#invite-preview").hidden = true;
         try {
-          const profile = await invoke("open_invite", { ticket });
+          const invite = await invoke("open_invite", { ticket });
+          if (sequence !== inviteOpenSequence) {
+            await invoke("decline_invite", { handle: invite.handle });
+            return;
+          }
+          currentInviteHandle = invite.handle;
+          const profile = invite.profile;
           document.querySelector("#invite-name").textContent = profile.display_name;
           document.querySelector("#invite-about").textContent = profile.about_me || "No profile description.";
           document.querySelector("#invite-preview").hidden = false;
           setStatus(`Review ${profile.display_name}'s profile before accepting.`);
         } catch (error) {
-          setStatus(`Could not open invite: ${error}`);
+          if (sequence === inviteOpenSequence) setStatus(`Could not open invite: ${error}`);
         }
       });
 
       document.querySelector("#accept-invite").addEventListener("click", async () => {
         try {
-          const requestId = await invoke("accept_invite");
+          if (!currentInviteHandle) throw new Error("Open an invite before accepting it.");
+          const requestId = await invoke("accept_invite", { handle: currentInviteHandle });
+          inviteOpenSequence += 1;
+          currentInviteHandle = null;
           document.querySelector("#invite-preview").hidden = true;
           document.querySelector("#invite-ticket").value = "";
           setStatus(`Invite accepted. Waiting for the issuer (request ${requestId}).`);
@@ -553,7 +568,10 @@
 
       document.querySelector("#decline-invite").addEventListener("click", async () => {
         try {
-          await invoke("decline_invite");
+          if (!currentInviteHandle) throw new Error("Open an invite before declining it.");
+          await invoke("decline_invite", { handle: currentInviteHandle });
+          inviteOpenSequence += 1;
+          currentInviteHandle = null;
           document.querySelector("#invite-preview").hidden = true;
           setStatus("Invite declined.");
         } catch (error) {
@@ -568,7 +586,7 @@
       document.querySelector("#refresh-history").addEventListener("click", refreshHistory);
       removePalButton.addEventListener("click", async () => {
         const endpointId = selectedPeer;
-        if (!endpointId || !window.confirm("Remove this Pal and stop active chats and transfers?")) return;
+        if (!endpointId || !window.confirm("Remove this Pal and stop active chats, meeting invitations, and transfers?")) return;
         removePalButton.disabled = true;
         try {
           await invoke("remove_pal", { endpointId });

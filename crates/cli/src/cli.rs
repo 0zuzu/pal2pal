@@ -19,8 +19,8 @@ fn print_help() {
     println!("Commands:");
     println!("  id              Print this endpoint's id");
     println!("  ping <endpoint-id>  Ping another endpoint using its endpoint ID");
-    println!("  ticket [uses]  Print a meeting ticket; optionally set its use count");
-    println!("  meet <ticket>   Join a meeting and add the other endpoint as a Pal");
+    println!("  ticket [uses]  Print a compact meeting ticket; optionally set its use count");
+    println!("  meet <ticket>   Join with a meeting ticket and add the other endpoint as a Pal");
     println!("  message <endpoint-id>  Start or reconnect a conversation");
     println!("  send <endpoint-id> <message>  Queue a direct message");
     println!("  history <endpoint-id> [count]  Show recent messages (default: 50)");
@@ -163,10 +163,15 @@ pub async fn run() -> Result<()> {
                 };
                 match core
                     .meeting
-                    .create_ticket("CLI invite".to_owned(), uses, 10 * 60)
+                    .create_ticket("CLI invite".to_owned(), uses, 3 * 60 * 60)
                     .await
                 {
-                    Ok(ticket) => println!("Meeting ticket:\n{ticket}"),
+                    Ok(summary) => println!(
+                        "Meeting invite:\n{}",
+                        summary
+                            .ticket
+                            .ok_or_else(|| anyhow!("created ticket has no active invite ticket"))?
+                    ),
                     Err(error) => println!("Meeting ticket unavailable: {error:#}"),
                 }
             }
@@ -177,8 +182,8 @@ pub async fn run() -> Result<()> {
                     continue;
                 };
                 match core.meeting.open_invite(ticket).await {
-                    Ok(profile) => {
-                        println!("Invite from {}. Accept? [y/N]", profile.display_name);
+                    Ok(invite) => {
+                        println!("Invite from {}. Accept? [y/N]", invite.profile.display_name);
                         print!("> ");
                         std::io::stdout().flush()?;
                         if lines
@@ -186,10 +191,10 @@ pub async fn run() -> Result<()> {
                             .await?
                             .is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y"))
                         {
-                            let request_id = core.meeting.accept_invite().await?;
+                            let request_id = core.meeting.accept_invite(&invite.handle).await?;
                             println!("Invite request {request_id} is pending.");
                         } else {
-                            core.meeting.decline_invite().await;
+                            core.meeting.decline_invite(&invite.handle).await?;
                             println!("Invite declined.");
                         }
                     }

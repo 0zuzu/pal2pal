@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use iroh::{
     Endpoint, EndpointId,
     endpoint::presets,
@@ -11,7 +11,7 @@ use iroh::{
 };
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
-use tokio::{sync::RwLock, task::JoinHandle};
+use tokio::sync::RwLock;
 
 use crate::{
     address_cache::{
@@ -24,16 +24,19 @@ use crate::{
     crypto,
     identity::{self, Identity},
     instance::InstanceGuard,
-    meeting::MeetingService,
+    meeting::{MeetingDependencies, MeetingService},
     monitor::Monitor,
-    pals::{PalProfile, Pals},
+    pals::{PalDirectory, PalProfile, Pals},
+    protocol_guard::{ProtocolGuard, ProtocolGuardControl},
     storage::{MessageStore, default_storage_dir},
-    transfer::{self, TransferService},
+    task_supervisor::TaskSupervisor,
+    transfer::{self, TransferService, TransferStartOptions},
 };
 
 const APP_NAME: &str = "pal2pal";
 const CONFIG_FILE_NAME: &str = "config.toml";
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const CORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct PingProtocol {
@@ -72,14 +75,15 @@ pub struct Core {
     pub local_profile: PalProfile,
     pub pals: Arc<RwLock<Pals>>,
     pub address_cache: Arc<RwLock<PeerAddressCache>>,
+    pal_directory: PalDirectory,
     pub monitor: Monitor,
     pub config: Arc<ConfigStore>,
     pub chat: Arc<ChatService>,
     pub meeting: MeetingService,
     pub transfers: Arc<TransferService>,
     router: Router,
-    mdns_task: JoinHandle<()>,
-    maintenance_task: JoinHandle<()>,
+    task_supervisor: Arc<TaskSupervisor>,
+    protocol_guards: Vec<ProtocolGuardControl>,
 }
 
 impl Core {
@@ -90,6 +94,7 @@ impl Core {
     }
 
     pub async fn start_with_monitor(display_name: Option<&str>, monitor: Monitor) -> Result<Self> {
+        let task_supervisor = Arc::new(TaskSupervisor::new());
         let instance = InstanceGuard::acquire()?;
         let identity = match identity::load_identity()? {
             Some(identity) => identity,
@@ -150,6 +155,7 @@ impl Core {
                     bench::ALPN.to_vec(),
                 ],
                 monitor.clone(),
+                task_supervisor.clone(),
             ))
             .bind_addr(format!("0.0.0.0:{}", settings.network.preferred_port_ipv4).as_str())?
             .bind_addr(format!("[::]:{}", settings.network.preferred_port_ipv6).as_str())?
@@ -160,44 +166,60 @@ impl Core {
         let mdns_pals = pals.clone();
         let mdns_cache = address_cache.clone();
         let mdns_monitor = monitor.clone();
-        let mdns_task = tokio::spawn(async move {
-            while let Some(event) = mdns_events.next().await {
-                match &event {
-                    DiscoveryEvent::Discovered { endpoint_info, .. } => {
-                        let endpoint_id = endpoint_info.endpoint_id;
-                        if mdns_pals.read().await.contains(&endpoint_id) {
-                            let addrs: Vec<_> = endpoint_info
-                                .ip_addrs()
-                                .filter(|addr| is_lan(addr))
-                                .copied()
-                                .collect();
-                            if !addrs.is_empty() {
-                                mdns_cache.write().await.remember_lan_addresses(
-                                    endpoint_id,
-                                    addrs,
-                                    Instant::now(),
-                                );
+        let mut mdns_shutdown = task_supervisor.subscribe();
+        ensure!(
+            task_supervisor.spawn(async move {
+                loop {
+                    let event = tokio::select! {
+                        _ = mdns_shutdown.changed() => break,
+                        event = mdns_events.next() => match event {
+                            Some(event) => event,
+                            None => break,
+                        },
+                    };
+                    match &event {
+                        DiscoveryEvent::Discovered { endpoint_info, .. } => {
+                            let endpoint_id = endpoint_info.endpoint_id;
+                            if mdns_pals.read().await.contains(&endpoint_id) {
+                                let addrs: Vec<_> = endpoint_info
+                                    .ip_addrs()
+                                    .filter(|addr| is_lan(addr))
+                                    .copied()
+                                    .collect();
+                                if !addrs.is_empty() {
+                                    mdns_cache.write().await.remember_lan_addresses(
+                                        endpoint_id,
+                                        addrs,
+                                        Instant::now(),
+                                    );
+                                }
                             }
                         }
+                        DiscoveryEvent::Expired { endpoint_id } => {
+                            mdns_cache.write().await.remove_lan_address(endpoint_id);
+                        }
+                        _ => {}
                     }
-                    DiscoveryEvent::Expired { endpoint_id } => {
-                        mdns_cache.write().await.remove_lan_address(endpoint_id);
-                    }
-                    _ => {}
+                    mdns_monitor.log(format!("mDNS address lookup event: {event:?}"));
                 }
-                mdns_monitor.log(format!("mDNS address lookup event: {event:?}"));
-            }
-        });
+            }),
+            "task supervisor stopped during startup"
+        );
 
-        let maintenance_task = {
-            let periodic_endpoint = endpoint.clone();
-            let periodic_pals = pals.clone();
-            let periodic_cache = address_cache.clone();
-            let periodic_monitor = monitor.clone();
-            tokio::spawn(async move {
+        ensure!(
+            {
+                let periodic_endpoint = endpoint.clone();
+                let periodic_pals = pals.clone();
+                let periodic_cache = address_cache.clone();
+                let periodic_monitor = monitor.clone();
+                let mut shutdown = task_supervisor.subscribe();
+                task_supervisor.spawn(async move {
                 let mut resolve_ticks = 0u32;
                 loop {
-                    tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+                    tokio::select! {
+                        _ = shutdown.changed() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(15 * 60)) => {}
+                    }
                     let now = match unix_now() {
                         Ok(now) => now,
                         Err(error) => {
@@ -213,6 +235,9 @@ impl Core {
                         .map(|pal| pal.endpoint_id)
                         .collect();
                     for endpoint_id in ids {
+                        if *shutdown.borrow() {
+                            return;
+                        }
                         let needs_resolve = {
                             let cache = periodic_cache.read().await;
                             !cache.has_fresh_fallback(&endpoint_id, now)
@@ -240,7 +265,10 @@ impl Core {
                                         }
                                     }
                                 };
-                                let _ = tokio::time::timeout(RESOLVE_TIMEOUT, drain).await;
+                                tokio::select! {
+                                    _ = shutdown.changed() => return,
+                                    _ = tokio::time::timeout(RESOLVE_TIMEOUT, drain) => {}
+                                }
                             }
                         }
                     }
@@ -254,7 +282,9 @@ impl Core {
                     }
                 }
             })
-        };
+            },
+            "task supervisor stopped during startup"
+        );
 
         let chat = Arc::new(ChatService::new(
             endpoint.clone(),
@@ -262,52 +292,125 @@ impl Core {
             address_cache.clone(),
             message_store,
             monitor.clone(),
+            task_supervisor.clone(),
         ));
-        let transfers = match TransferService::start_with_download_dir(
-            endpoint.clone(),
+        let transfers =
+            match TransferService::start_with_download_dir_and_supervisor(TransferStartOptions {
+                endpoint: endpoint.clone(),
+                pals: pals.clone(),
+                address_cache: address_cache.clone(),
+                monitor: monitor.clone(),
+                store_dir: &store_dir,
+                configured_download_dir: settings.files.download_dir.as_deref(),
+                auto_reinstate_offers: settings.files.auto_reinstate_offers,
+                auto_resume_downloads: settings.files.auto_resume_downloads,
+                task_supervisor: task_supervisor.clone(),
+            })
+            .await
+            {
+                Ok(transfers) => transfers,
+                Err(error) => {
+                    task_supervisor.cancel();
+                    chat.shutdown();
+                    let deadline = tokio::time::Instant::now() + CORE_SHUTDOWN_TIMEOUT;
+                    if let Err(cleanup_error) = task_supervisor.shutdown_until(deadline).await {
+                        monitor.log(format!("startup task cleanup failed: {cleanup_error:#}"));
+                    }
+                    if tokio::time::timeout_at(deadline, endpoint.close())
+                        .await
+                        .is_err()
+                    {
+                        monitor.log("endpoint close timed out during startup cleanup");
+                    }
+                    monitor.stop();
+                    return Err(error).context("starting the transfer service");
+                }
+            };
+        let (ping, ping_control) = ProtocolGuard::new(
+            PingProtocol {
+                monitor: monitor.clone(),
+            },
+            monitor.clone(),
+        );
+        let (chat_protocol, chat_control) = ProtocolGuard::new(chat.protocol(), monitor.clone());
+        let (transfer_protocol, transfer_control) =
+            ProtocolGuard::new(transfers.protocol(), monitor.clone());
+        let (bench_protocol, bench_control) =
+            ProtocolGuard::new(bench::BenchProtocol, monitor.clone());
+        let router = Router::builder(endpoint.clone())
+            .accept(iroh_ping::ALPN, ping)
+            .accept(chat::ALPN, chat_protocol)
+            .accept(iroh_blobs::ALPN, transfer_protocol)
+            .accept(bench::ALPN, bench_protocol)
+            .spawn();
+        let protocol_guards = vec![ping_control, chat_control, transfer_control, bench_control];
+        chat.resume_pending(pending_chat_peers).await;
+        let resume_transfers = transfers.clone();
+        let resume_chat = chat.clone();
+        let pal_tasks = task_supervisor.clone();
+        let resume_monitor = monitor.clone();
+        let pal_directory = PalDirectory::new(
+            local_endpoint_id,
             pals.clone(),
             address_cache.clone(),
-            monitor.clone(),
-            &store_dir,
-            settings.files.download_dir.as_deref(),
-            settings.files.auto_reinstate_offers,
-            settings.files.auto_resume_downloads,
-        )
+            Arc::new(move |remote| {
+                let transfers = resume_transfers.clone();
+                let chat = resume_chat.clone();
+                let monitor = resume_monitor.clone();
+                ensure!(
+                    pal_tasks.spawn(async move {
+                        transfers.resume_downloads_from(remote).await;
+                        if let Err(error) = chat.resume_peer(remote).await {
+                            monitor.log(format!(
+                                "failed to resume chat with newly added Pal remote={remote} error={error:#}"
+                            ));
+                        }
+                    }),
+                    "task supervisor stopped while adding a Pal"
+                );
+                Ok(())
+            }),
+        );
+        let meeting = match MeetingService::start(MeetingDependencies {
+            store: meeting_store,
+            local_secret_key: identity.secret_key.clone(),
+            main_endpoint: endpoint.clone(),
+            local_profile: local_profile.clone(),
+            pal_directory: pal_directory.clone(),
+            monitor: monitor.clone(),
+            task_supervisor: task_supervisor.clone(),
+        })
         .await
         {
-            Ok(transfers) => transfers,
+            Ok(meeting) => meeting,
             Err(error) => {
-                monitor.stop();
-                mdns_task.abort();
-                maintenance_task.abort();
+                for guard in &protocol_guards {
+                    guard.stop();
+                }
                 chat.shutdown();
-                return Err(error).context("starting the transfer service");
+                transfers.shutdown();
+                task_supervisor.cancel();
+                let deadline = tokio::time::Instant::now() + CORE_SHUTDOWN_TIMEOUT;
+                match tokio::time::timeout_at(deadline, router.shutdown()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(cleanup_error)) => monitor.log(format!(
+                        "protocol router startup cleanup failed: {cleanup_error:#}"
+                    )),
+                    Err(_) => monitor.log("protocol router startup cleanup timed out"),
+                }
+                if tokio::time::timeout_at(deadline, endpoint.close())
+                    .await
+                    .is_err()
+                {
+                    monitor.log("endpoint close timed out during startup cleanup");
+                }
+                if let Err(cleanup_error) = task_supervisor.shutdown_until(deadline).await {
+                    monitor.log(format!("startup task cleanup failed: {cleanup_error:#}"));
+                }
+                monitor.stop();
+                return Err(error).context("starting the meeting service");
             }
         };
-        let router = Router::builder(endpoint.clone())
-            .accept(
-                iroh_ping::ALPN,
-                PingProtocol {
-                    monitor: monitor.clone(),
-                },
-            )
-            .accept(chat::ALPN, chat.protocol())
-            .accept(iroh_blobs::ALPN, transfers.protocol())
-            .accept(bench::ALPN, bench::BenchProtocol)
-            .spawn();
-        chat.resume_pending(pending_chat_peers).await;
-        let meeting = MeetingService::start(
-            meeting_store,
-            local_endpoint_id,
-            identity.secret_key.clone(),
-            endpoint.clone(),
-            local_profile.clone(),
-            pals.clone(),
-            address_cache.clone(),
-            transfers.clone(),
-            monitor.clone(),
-        )
-        .await?;
 
         Ok(Self {
             _instance: instance,
@@ -316,14 +419,15 @@ impl Core {
             local_profile,
             pals,
             address_cache,
+            pal_directory,
             monitor,
             config,
             chat,
             meeting,
             transfers,
             router,
-            mdns_task,
-            maintenance_task,
+            task_supervisor,
+            protocol_guards,
         })
     }
 
@@ -332,36 +436,64 @@ impl Core {
     }
 
     pub async fn remove_pal(&self, remote: EndpointId) -> Result<bool> {
-        let removed = self.pals.write().await.remove(&remote)?;
+        if !self.pals.read().await.contains(&remote) {
+            return Ok(false);
+        }
+        let meeting_result = self.meeting.remove_peer(remote).await;
+        let removal = self.pal_directory.remove_pal(remote).await;
         self.chat.remove_peer(remote);
         self.transfers.remove_peer(remote);
+        for guard in &self.protocol_guards {
+            guard.close_peer(remote);
+        }
+        let removed = removal?;
         if removed {
-            self.address_cache.write().await.remove(&remote);
-            self.address_cache
-                .read()
-                .await
-                .persist()
-                .await
-                .context("Pal was removed but its cached addresses could not be cleared")?;
             self.monitor.log(format!("removed Pal remote={remote}"));
+            meeting_result?;
         }
         Ok(removed)
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        self.monitor.stop();
-        self.mdns_task.abort();
-        self.maintenance_task.abort();
-        let meeting_shutdown = self.meeting.shutdown().await;
+        let deadline = tokio::time::Instant::now() + CORE_SHUTDOWN_TIMEOUT;
+        for guard in &self.protocol_guards {
+            guard.stop();
+        }
         self.chat.shutdown();
         self.transfers.shutdown();
-        self.endpoint.close().await;
-        let router_shutdown = self
-            .router
-            .shutdown()
+        self.task_supervisor.cancel();
+
+        let mut errors = Vec::new();
+        match tokio::time::timeout_at(deadline, self.meeting.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => errors.push(format!("meeting shutdown failed: {error:#}")),
+            Err(_) => errors.push("meeting shutdown exceeded the shutdown deadline".to_owned()),
+        }
+        match tokio::time::timeout_at(deadline, self.router.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => errors.push(format!("protocol router shutdown failed: {error:#}")),
+            Err(_) => {
+                errors.push("protocol router shutdown exceeded the shutdown deadline".to_owned())
+            }
+        }
+        if tokio::time::timeout_at(deadline, self.endpoint.close())
             .await
-            .context("shutting down protocol router");
-        meeting_shutdown?;
-        router_shutdown
+            .is_err()
+        {
+            errors.push("endpoint close exceeded the shutdown deadline".to_owned());
+        }
+        match self.task_supervisor.shutdown_until(deadline).await {
+            Ok(aborted) if aborted > 0 => self.monitor.log(format!(
+                "aborted {aborted} supervised task(s) at shutdown deadline"
+            )),
+            Ok(_) => {}
+            Err(error) => errors.push(format!("supervised task shutdown failed: {error:#}")),
+        }
+        self.monitor.stop();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(errors.join("; ")))
+        }
     }
 }
