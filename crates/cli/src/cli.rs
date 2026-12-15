@@ -163,20 +163,20 @@ pub async fn run() -> Result<()> {
                 };
                 match core
                     .meeting
-                    .create_ticket("CLI invite".to_owned(), uses, 3 * 60 * 60)
+                    .create_ticket("CLI invite".to_owned(), uses, 10 * 60)
                     .await
                 {
-                    Ok((_, link)) => println!("Meeting invite:\n{link}"),
+                    Ok(ticket) => println!("Meeting ticket:\n{ticket}"),
                     Err(error) => println!("Meeting ticket unavailable: {error:#}"),
                 }
             }
             "meet" => {
-                let Some(link) = parts.next() else {
+                let Some(ticket) = parts.next() else {
                     println!("usage: meet <ticket>");
                     println!();
                     continue;
                 };
-                match core.meeting.open_invite(link).await {
+                match core.meeting.open_invite(ticket).await {
                     Ok(profile) => {
                         println!("Invite from {}. Accept? [y/N]", profile.display_name);
                         print!("> ");

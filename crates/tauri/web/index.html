@@ -56,8 +56,8 @@
           <input id="ticket-label" value="Friend" maxlength="64" required />
           <label for="ticket-uses">Uses</label>
           <input id="ticket-uses" type="number" min="1" value="1" required />
-          <label for="ticket-ttl">Lifetime (hours)</label>
-          <input id="ticket-ttl" type="number" min="1" value="72" required />
+          <label for="ticket-ttl">Lifetime (minutes)</label>
+          <input id="ticket-ttl" type="number" min="1" value="10" required />
           <button type="submit">Create ticket</button>
         </form>
         <div class="row">
@@ -67,8 +67,8 @@
         <div id="ticket-list" aria-live="polite"></div>
         <h2>Join an invite</h2>
         <form id="open-invite-form">
-          <label class="field" for="invite-link">Invite link
-            <textarea id="invite-link" rows="3" required></textarea>
+          <label class="field" for="invite-ticket">Invite ticket
+            <textarea id="invite-ticket" rows="3" required></textarea>
           </label>
           <button type="submit">View invite</button>
         </form>
@@ -311,13 +311,13 @@
         const expiry = document.createElement("p");
         expiry.textContent = `Expires: ${new Date(ticket.expiresAt * 1000).toLocaleString()}`;
         card.append(expiry);
-        if (ticket.link) {
-          const link = document.createElement("textarea");
-          link.rows = 3;
-          link.readOnly = true;
-          link.setAttribute("aria-label", `Invite link for ${ticket.label}`);
-          link.value = ticket.link;
-          card.append(link);
+        if (ticket.ticket) {
+          const inviteTicket = document.createElement("textarea");
+          inviteTicket.rows = 3;
+          inviteTicket.readOnly = true;
+          inviteTicket.setAttribute("aria-label", `Invite ticket for ${ticket.label}`);
+          inviteTicket.value = ticket.ticket;
+          card.append(inviteTicket);
         }
         const revoke = document.createElement("button");
         revoke.type = "button";
@@ -516,11 +516,11 @@
         event.preventDefault();
         const uses = document.querySelector("#ticket-uses").valueAsNumber;
         const label = document.querySelector("#ticket-label").value.trim();
-        const ttl = document.querySelector("#ticket-ttl").valueAsNumber * 60 * 60;
+        const ttl = document.querySelector("#ticket-ttl").valueAsNumber * 60;
         try {
           await invoke("create_invite_ticket", { label, uses, ttl });
           await refreshTickets();
-          setStatus(`Invite ticket ready for ${label}. Share its link with your invitee.`);
+          setStatus(`Invite ticket ready for ${label}. Share it with your invitee.`);
         } catch (error) {
           setStatus(`Could not create invite ticket: ${error}`);
         }
@@ -528,9 +528,9 @@
 
       document.querySelector("#open-invite-form").addEventListener("submit", async (event) => {
         event.preventDefault();
-        const link = document.querySelector("#invite-link").value.trim();
+        const ticket = document.querySelector("#invite-ticket").value.trim();
         try {
-          const profile = await invoke("open_invite", { link });
+          const profile = await invoke("open_invite", { ticket });
           document.querySelector("#invite-name").textContent = profile.display_name;
           document.querySelector("#invite-about").textContent = profile.about_me || "No profile description.";
           document.querySelector("#invite-preview").hidden = false;
@@ -544,7 +544,7 @@
         try {
           const requestId = await invoke("accept_invite");
           document.querySelector("#invite-preview").hidden = true;
-          document.querySelector("#invite-link").value = "";
+          document.querySelector("#invite-ticket").value = "";
           setStatus(`Invite accepted. Waiting for the issuer (request ${requestId}).`);
         } catch (error) {
           setStatus(`Could not accept invite: ${error}`);

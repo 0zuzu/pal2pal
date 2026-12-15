@@ -4,7 +4,7 @@ Pal2Pal is a desktop app for peer-to-peer file transfer and messaging between tr
 
 ## Add a Pal
 
-Open **Invite**, create a labeled ticket, and share its link. The invitee opens the link and confirms your profile. Accepted Pals can chat and share files.
+Open **Invite**, create a labeled ticket (10 minutes by default), and share it with someone while you are both online. The invitee enters the ticket and confirms your profile. Accepted Pals can chat and share files.
 
 ## Development
 

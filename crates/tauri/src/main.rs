@@ -10,7 +10,7 @@ use pal2pal_core::{
     chat::ChatMessage,
     config::Config,
     identity,
-    meeting::{InviteTicket, PendingRequestSummary, TicketSummary},
+    meeting::{PendingRequestSummary, TicketSummary},
     monitor::Monitor,
     pals::Pal,
     transfer::{DownloadState, OfferTicket, PathKind},
@@ -22,13 +22,6 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 struct AppState {
     core: Mutex<Option<Arc<Core>>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct InviteTicketResult {
-    ticket: InviteTicket,
-    link: String,
 }
 
 #[derive(Serialize)]
@@ -177,14 +170,12 @@ async fn create_invite_ticket(
     label: String,
     uses: u64,
     ttl: u64,
-) -> Result<InviteTicketResult, String> {
+) -> Result<String, String> {
     let core = running_core(&state).await?;
-    let (ticket, link) = core
-        .meeting
+    core.meeting
         .create_ticket(label, uses, ttl)
         .await
-        .map_err(|error| format!("{error:#}"))?;
-    Ok(InviteTicketResult { ticket, link })
+        .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -243,11 +234,11 @@ async fn decline_meeting_request(
 #[tauri::command]
 async fn open_invite(
     state: State<'_, AppState>,
-    link: String,
+    ticket: String,
 ) -> Result<pal2pal_core::pals::PalProfile, String> {
     let core = running_core(&state).await?;
     core.meeting
-        .open_invite(&link)
+        .open_invite(&ticket)
         .await
         .map_err(|error| format!("{error:#}"))
 }

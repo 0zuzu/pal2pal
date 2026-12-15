@@ -7,7 +7,7 @@ use std::{
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::{EndpointAddr, EndpointId, RelayUrl};
+use iroh::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::fs;
@@ -39,8 +39,7 @@ CREATE TABLE IF NOT EXISTS meeting_key (
 );
 CREATE TABLE IF NOT EXISTS meeting_tickets (
     ticket_id TEXT PRIMARY KEY,
-    secret BLOB NOT NULL,
-    relay_url TEXT NOT NULL,
+    secret BLOB NOT NULL UNIQUE CHECK (length(secret) = 4),
     label TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
@@ -70,7 +69,7 @@ CREATE TABLE IF NOT EXISTS outgoing_invites (
 );
 ";
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 #[cfg(test)]
 static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -106,8 +105,7 @@ pub(crate) struct MessageStore {
 #[derive(Clone, Debug)]
 pub(crate) struct StoredTicket {
     pub ticket_id: [u8; 16],
-    pub secret: [u8; 32],
-    pub relay_url: RelayUrl,
+    pub secret: [u8; 4],
     pub label: String,
     pub created_at: u64,
     pub expires_at: u64,
@@ -183,6 +181,14 @@ impl MessageStore {
                 connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
             if schema_version > SCHEMA_VERSION {
                 bail!("chat history database schema is newer than this version of Pal2Pal");
+            }
+            if schema_version < SCHEMA_VERSION {
+                connection.execute_batch(
+                    "DROP TABLE IF EXISTS outgoing_invites;
+                     DROP TABLE IF EXISTS meeting_requests;
+                     DROP TABLE IF EXISTS meeting_tickets;
+                     DROP TABLE IF EXISTS meeting_key;",
+                )?;
             }
             connection.execute_batch(SCHEMA)?;
             connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -464,12 +470,11 @@ impl MeetingStore {
             .call(move |connection| -> rusqlite::Result<()> {
                 connection.execute(
                     "INSERT INTO meeting_tickets
-                     (ticket_id, secret, relay_url, label, created_at, expires_at, uses_total, uses_consumed, closed)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0)",
+                     (ticket_id, secret, label, created_at, expires_at, uses_total, uses_consumed, closed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)",
                     params![
                         hex::encode(ticket.ticket_id),
                         ticket.secret.as_slice(),
-                        ticket.relay_url.to_string(),
                         ticket.label,
                         to_db_i64(ticket.created_at)?,
                         to_db_i64(ticket.expires_at)?,
@@ -482,13 +487,26 @@ impl MeetingStore {
             .map_err(|error| anyhow!("failed to save meeting ticket: {error}"))
     }
 
+    pub(crate) async fn meeting_secret_exists(&self, secret: [u8; 4]) -> Result<bool> {
+        self.db
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meeting_tickets WHERE secret = ?1)",
+                    [secret.as_slice()],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .context("failed to check meeting ticket secret")
+    }
+
     pub(crate) async fn get_ticket(&self, ticket_id: [u8; 16]) -> Result<Option<StoredTicket>> {
         self.db
             .call(move |connection| {
                 connection
                     .query_row(
                         "SELECT ticket_id, secret, label, created_at, expires_at, uses_total,
-                                uses_consumed, closed, relay_url
+                                uses_consumed, closed
                          FROM meeting_tickets WHERE ticket_id = ?1",
                         [hex::encode(ticket_id)],
                         row_to_ticket,
@@ -499,12 +517,32 @@ impl MeetingStore {
             .context("failed to load meeting ticket")
     }
 
+    pub(crate) async fn get_ticket_by_secret(
+        &self,
+        secret: [u8; 4],
+    ) -> Result<Option<StoredTicket>> {
+        self.db
+            .call(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT ticket_id, secret, label, created_at, expires_at, uses_total,
+                                uses_consumed, closed
+                         FROM meeting_tickets WHERE secret = ?1",
+                        [secret.as_slice()],
+                        row_to_ticket,
+                    )
+                    .optional()
+            })
+            .await
+            .context("failed to load meeting ticket by secret")
+    }
+
     pub(crate) async fn list_tickets(&self) -> Result<Vec<StoredTicket>> {
         self.db
             .call(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT ticket_id, secret, label, created_at, expires_at, uses_total,
-                            uses_consumed, closed, relay_url
+                            uses_consumed, closed
                      FROM meeting_tickets ORDER BY created_at DESC, ticket_id",
                 )?;
                 let rows = statement.query_map([], row_to_ticket)?;
@@ -521,7 +559,7 @@ impl MeetingStore {
                 let inactive = {
                     let mut statement = transaction.prepare(
                         "SELECT t.ticket_id, t.secret, t.label, t.created_at, t.expires_at,
-                                t.uses_total, t.uses_consumed, t.closed, t.relay_url
+                                t.uses_total, t.uses_consumed, t.closed
                          FROM meeting_tickets t
                          WHERE (t.expires_at <= ?1 OR t.closed != 0
                                 OR t.uses_consumed >= t.uses_total)
@@ -571,7 +609,7 @@ impl MeetingStore {
         profile: PalProfile,
         main_addr: EndpointAddr,
         created_at: u64,
-        secret: [u8; 32],
+        secret: [u8; 4],
     ) -> Result<InsertRequestResult> {
         let profile_json = serde_json::to_string(&profile)?;
         let addr_json = serde_json::to_string(&main_addr)?;
@@ -597,10 +635,10 @@ impl MeetingStore {
                     .optional()?;
                 let Some((stored_secret, expires_at, uses_total, uses_consumed, closed)) = ticket
                 else {
-                    let _ = secret.ct_eq(&[0; 32]);
+                    let _ = secret.ct_eq(&[0; 4]);
                     return Ok(InsertRequestResult::Rejected);
                 };
-                let secret_matches = match <[u8; 32]>::try_from(stored_secret.as_slice()) {
+                let secret_matches = match <[u8; 4]>::try_from(stored_secret.as_slice()) {
                     Ok(stored_secret) => bool::from(stored_secret.ct_eq(&secret)),
                     Err(_) => false,
                 };
@@ -941,14 +979,9 @@ fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<StoredTicket> {
             )),
         )
     })?;
-    let relay_text: String = row.get(8)?;
-    let relay_url = relay_text.parse::<RelayUrl>().map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(error))
-    })?;
     Ok(StoredTicket {
         ticket_id: parse_id_text(&ticket_id)?,
         secret,
-        relay_url,
         label: row.get(2)?,
         created_at: from_db_u64(row.get(3)?, 3)?,
         expires_at: from_db_u64(row.get(4)?, 4)?,
@@ -1236,10 +1269,6 @@ mod tests {
         }
     }
 
-    fn test_relay() -> RelayUrl {
-        "https://relay.example".parse().unwrap()
-    }
-
     async fn test_meeting_store() -> (
         PathBuf,
         crate::crypto::StorageKey,
@@ -1259,8 +1288,7 @@ mod tests {
         store
             .create_ticket(StoredTicket {
                 ticket_id: [1; 16],
-                secret: [2; 32],
-                relay_url: test_relay(),
+                secret: *b"aaaa",
                 label: "friends".to_owned(),
                 created_at: 1,
                 expires_at: 1_000,
@@ -1280,7 +1308,7 @@ mod tests {
                         test_profile("Invitee"),
                         addr.clone(),
                         100,
-                        [2; 32]
+                        *b"aaaa"
                     )
                     .await
                     .unwrap(),
@@ -1295,7 +1323,7 @@ mod tests {
                     test_profile("Retry"),
                     addr.clone(),
                     2_000,
-                    [2; 32]
+                    *b"aaaa"
                 )
                 .await
                 .unwrap(),
@@ -1327,8 +1355,7 @@ mod tests {
         store
             .create_ticket(StoredTicket {
                 ticket_id: [11; 16],
-                secret: [12; 32],
-                relay_url: test_relay(),
+                secret: *b"bbbb",
                 label: "group".to_owned(),
                 created_at: 1,
                 expires_at: 100_000,
@@ -1348,7 +1375,7 @@ mod tests {
                         test_profile("Invitee"),
                         addr.clone(),
                         10,
-                        [12; 32],
+                        *b"bbbb",
                     )
                     .await
                     .unwrap(),
@@ -1363,7 +1390,7 @@ mod tests {
                     test_profile("Invitee"),
                     addr,
                     10,
-                    [12; 32],
+                    *b"bbbb",
                 )
                 .await
                 .unwrap(),
@@ -1390,8 +1417,11 @@ mod tests {
             store
                 .create_ticket(StoredTicket {
                     ticket_id,
-                    secret: [33; 32],
-                    relay_url: test_relay(),
+                    secret: if ticket_id == [31; 16] {
+                        *b"cccc"
+                    } else {
+                        *b"dddd"
+                    },
                     label: "expired".to_owned(),
                     created_at: 1,
                     expires_at: 100,
@@ -1409,7 +1439,7 @@ mod tests {
                 test_profile("Invitee"),
                 EndpointAddr::new(SecretKey::generate().public()),
                 10,
-                [33; 32],
+                *b"dddd",
             )
             .await
             .unwrap();
@@ -1438,8 +1468,7 @@ mod tests {
         store
             .create_ticket(StoredTicket {
                 ticket_id: [36; 16],
-                secret: [37; 32],
-                relay_url: test_relay(),
+                secret: *b"eeee",
                 label: "used up".to_owned(),
                 created_at: 1,
                 expires_at: 1_000_000,
@@ -1456,7 +1485,7 @@ mod tests {
                 test_profile("Invitee"),
                 EndpointAddr::new(SecretKey::generate().public()),
                 10,
-                [37; 32],
+                *b"eeee",
             )
             .await
             .unwrap();
@@ -1475,11 +1504,11 @@ mod tests {
     #[tokio::test]
     async fn outgoing_invites_and_ticket_secrets_survive_reopen() {
         let (root, key, messages, store) = test_meeting_store().await;
+        let endpoint_key = store.get_or_create_meeting_key([24; 32]).await.unwrap();
         store
             .create_ticket(StoredTicket {
                 ticket_id: [21; 16],
-                secret: [22; 32],
-                relay_url: test_relay(),
+                secret: *b"ffff",
                 label: "reopen".to_owned(),
                 created_at: 1,
                 expires_at: 5_000,
@@ -1491,7 +1520,7 @@ mod tests {
             .unwrap();
         let invite = OutgoingInvite {
             request_id: [23; 16],
-            ticket: "pal2pal://invite/example".to_owned(),
+            ticket: "endpoint.secret.123456".to_owned(),
             issuer_profile: test_profile("Issuer"),
             created_at: 2,
             give_up_at: 3_000,
@@ -1503,9 +1532,11 @@ mod tests {
 
         let reopened = MessageStore::open(root.clone(), key).await.unwrap();
         let meeting = reopened.meeting_store();
+        assert_eq!(meeting.meeting_key().await.unwrap(), Some(endpoint_key));
+        assert!(meeting.should_serve(3).await.unwrap());
         assert_eq!(
             meeting.get_ticket([21; 16]).await.unwrap().unwrap().secret,
-            [22; 32]
+            *b"ffff"
         );
         let saved = meeting.outgoing_invites().await.unwrap();
         assert_eq!(saved.len(), 1);
