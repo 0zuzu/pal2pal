@@ -7,7 +7,7 @@ use std::{
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::{EndpointAddr, EndpointId, RelayUrl};
+use iroh::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::fs;
@@ -39,8 +39,7 @@ CREATE TABLE IF NOT EXISTS meeting_key (
 );
 CREATE TABLE IF NOT EXISTS meeting_tickets (
     ticket_id TEXT PRIMARY KEY,
-    secret BLOB NOT NULL,
-    relay_url TEXT NOT NULL,
+    secret BLOB NOT NULL UNIQUE CHECK (length(secret) = 4),
     label TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
@@ -70,7 +69,7 @@ CREATE TABLE IF NOT EXISTS outgoing_invites (
 );
 ";
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 pub(crate) const MEETING_REQUEST_TTL_SECS: u64 = 24 * 60 * 60;
 #[cfg(test)]
 static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(0);
@@ -107,8 +106,7 @@ pub(crate) struct MessageStore {
 #[derive(Clone, Debug)]
 pub(crate) struct StoredTicket {
     pub ticket_id: [u8; 16],
-    pub secret: [u8; 32],
-    pub relay_url: RelayUrl,
+    pub secret: [u8; 4],
     pub label: String,
     pub created_at: u64,
     pub expires_at: u64,
@@ -184,6 +182,14 @@ impl MessageStore {
                 connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
             if schema_version > SCHEMA_VERSION {
                 bail!("chat history database schema is newer than this version of Pal2Pal");
+            }
+            if schema_version < SCHEMA_VERSION {
+                connection.execute_batch(
+                    "DROP TABLE IF EXISTS outgoing_invites;
+                     DROP TABLE IF EXISTS meeting_requests;
+                     DROP TABLE IF EXISTS meeting_tickets;
+                     DROP TABLE IF EXISTS meeting_key;",
+                )?;
             }
             connection.execute_batch(SCHEMA)?;
             connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -460,17 +466,29 @@ impl MeetingStore {
             .map_err(|error| anyhow!("failed to remove meeting endpoint key: {error}"))
     }
 
+    pub(crate) async fn meeting_secret_exists(&self, secret: [u8; 4]) -> Result<bool> {
+        self.db
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meeting_tickets WHERE secret = ?1)",
+                    [secret.as_slice()],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .context("failed to check meeting ticket secret")
+    }
+
     pub(crate) async fn create_ticket(&self, ticket: StoredTicket) -> Result<()> {
         self.db
             .call(move |connection| -> rusqlite::Result<()> {
                 connection.execute(
                     "INSERT INTO meeting_tickets
-                     (ticket_id, secret, relay_url, label, created_at, expires_at, uses_total, uses_consumed, closed)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0)",
+                     (ticket_id, secret, label, created_at, expires_at, uses_total, uses_consumed, closed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)",
                     params![
                         hex::encode(ticket.ticket_id),
                         ticket.secret.as_slice(),
-                        ticket.relay_url.to_string(),
                         ticket.label,
                         to_db_i64(ticket.created_at)?,
                         to_db_i64(ticket.expires_at)?,
@@ -489,7 +507,7 @@ impl MeetingStore {
                 connection
                     .query_row(
                         "SELECT ticket_id, secret, label, created_at, expires_at, uses_total,
-                                uses_consumed, closed, relay_url
+                                uses_consumed, closed
                          FROM meeting_tickets WHERE ticket_id = ?1",
                         [hex::encode(ticket_id)],
                         row_to_ticket,
@@ -500,12 +518,32 @@ impl MeetingStore {
             .context("failed to load meeting ticket")
     }
 
+    pub(crate) async fn get_ticket_by_secret(
+        &self,
+        secret: [u8; 4],
+    ) -> Result<Option<StoredTicket>> {
+        self.db
+            .call(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT ticket_id, secret, label, created_at, expires_at, uses_total,
+                                uses_consumed, closed
+                         FROM meeting_tickets WHERE secret = ?1",
+                        [secret.as_slice()],
+                        row_to_ticket,
+                    )
+                    .optional()
+            })
+            .await
+            .context("failed to load meeting ticket by secret")
+    }
+
     pub(crate) async fn list_tickets(&self) -> Result<Vec<StoredTicket>> {
         self.db
             .call(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT ticket_id, secret, label, created_at, expires_at, uses_total,
-                            uses_consumed, closed, relay_url
+                            uses_consumed, closed
                      FROM meeting_tickets ORDER BY created_at DESC, ticket_id",
                 )?;
                 let rows = statement.query_map([], row_to_ticket)?;
@@ -522,7 +560,7 @@ impl MeetingStore {
                 let inactive = {
                     let mut statement = transaction.prepare(
                         "SELECT t.ticket_id, t.secret, t.label, t.created_at, t.expires_at,
-                                t.uses_total, t.uses_consumed, t.closed, t.relay_url
+                                t.uses_total, t.uses_consumed, t.closed
                          FROM meeting_tickets t
                          WHERE (t.expires_at <= ?1 OR t.closed != 0
                                 OR t.uses_consumed >= t.uses_total)
@@ -568,11 +606,10 @@ impl MeetingStore {
     pub(crate) async fn insert_request(
         &self,
         request_id: [u8; 16],
-        ticket_id: [u8; 16],
         profile: PalProfile,
         main_addr: EndpointAddr,
         created_at: u64,
-        secret: [u8; 32],
+        secret: [u8; 4],
     ) -> Result<InsertRequestResult> {
         let profile_json = serde_json::to_string(&profile)?;
         let addr_json = serde_json::to_string(&main_addr)?;
@@ -580,11 +617,11 @@ impl MeetingStore {
             .db
             .call(move |connection| -> rusqlite::Result<InsertRequestResult> {
                 let transaction = connection.unchecked_transaction()?;
-                let ticket: Option<(Vec<u8>, i64, i64, i64, i64)> = transaction
+                let ticket: Option<(String, Vec<u8>, i64, i64, i64, i64)> = transaction
                     .query_row(
-                        "SELECT secret, expires_at, uses_total, uses_consumed, closed
-                         FROM meeting_tickets WHERE ticket_id = ?1",
-                        [hex::encode(ticket_id)],
+                        "SELECT ticket_id, secret, expires_at, uses_total, uses_consumed, closed
+                         FROM meeting_tickets WHERE secret = ?1",
+                        [secret.as_slice()],
                         |row| {
                             Ok((
                                 row.get(0)?,
@@ -592,22 +629,32 @@ impl MeetingStore {
                                 row.get(2)?,
                                 row.get(3)?,
                                 row.get(4)?,
+                                row.get(5)?,
                             ))
                         },
                     )
                     .optional()?;
-                let Some((stored_secret, expires_at, uses_total, uses_consumed, closed)) = ticket
+                let Some((
+                    ticket_id_text,
+                    stored_secret,
+                    expires_at,
+                    uses_total,
+                    uses_consumed,
+                    closed,
+                )) = ticket
                 else {
-                    let _ = secret.ct_eq(&[0; 32]);
+                    let _ = secret.ct_eq(&[0; 4]);
                     return Ok(InsertRequestResult::Rejected);
                 };
-                let secret_matches = match <[u8; 32]>::try_from(stored_secret.as_slice()) {
+                let secret_matches = match <[u8; 4]>::try_from(stored_secret.as_slice()) {
                     Ok(stored_secret) => bool::from(stored_secret.ct_eq(&secret)),
                     Err(_) => false,
                 };
                 if !secret_matches {
                     return Ok(InsertRequestResult::Rejected);
                 }
+                let ticket_id = parse_id_text(&ticket_id_text)?;
+                let ticket_id_text = hex::encode(ticket_id);
                 let existing: Option<String> = transaction
                     .query_row(
                         "SELECT ticket_id FROM meeting_requests WHERE request_id = ?1",
@@ -617,7 +664,7 @@ impl MeetingStore {
                     .optional()?;
                 if let Some(existing_ticket_id) = existing {
                     transaction.commit()?;
-                    return Ok(if existing_ticket_id == hex::encode(ticket_id) {
+                    return Ok(if existing_ticket_id == ticket_id_text {
                         InsertRequestResult::Exists
                     } else {
                         InsertRequestResult::Rejected
@@ -626,7 +673,7 @@ impl MeetingStore {
                 let pending_count: i64 = transaction.query_row(
                     "SELECT count(*) FROM meeting_requests
                      WHERE ticket_id = ?1 AND state = 'pending'",
-                    [hex::encode(ticket_id)],
+                    [ticket_id_text.clone()],
                     |row| row.get(0),
                 )?;
                 let now = to_db_i64(created_at)?;
@@ -644,7 +691,7 @@ impl MeetingStore {
                      VALUES (?1, ?2, 'pending', ?3, ?4, ?5, NULL, 0)",
                     params![
                         hex::encode(request_id),
-                        hex::encode(ticket_id),
+                        ticket_id_text,
                         profile_json,
                         addr_json,
                         now,
@@ -943,14 +990,9 @@ fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<StoredTicket> {
             )),
         )
     })?;
-    let relay_text: String = row.get(8)?;
-    let relay_url = relay_text.parse::<RelayUrl>().map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(error))
-    })?;
     Ok(StoredTicket {
         ticket_id: parse_id_text(&ticket_id)?,
         secret,
-        relay_url,
         label: row.get(2)?,
         created_at: from_db_u64(row.get(3)?, 3)?,
         expires_at: from_db_u64(row.get(4)?, 4)?,
@@ -1230,16 +1272,86 @@ mod tests {
         fs::remove_dir_all(root).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn schema_v2_migration_discards_incompatible_invites_and_preserves_chat_history() {
+        let root = test_directory();
+        let key = derive_storage_key(&SecretKey::generate()).unwrap();
+        let peer = SecretKey::generate().public();
+        let store = MessageStore::open(root.clone(), key.clone()).await.unwrap();
+        store
+            .insert_outgoing(peer, [1; 16], "preserved".to_owned())
+            .await
+            .unwrap();
+        store
+            .db
+            .call(|connection| -> rusqlite::Result<()> {
+                connection.execute_batch(
+                    "DROP TABLE meeting_requests;
+                     DROP TABLE outgoing_invites;
+                     DROP TABLE meeting_tickets;
+                     DROP TABLE meeting_key;
+                     CREATE TABLE meeting_key (
+                         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                         secret_key BLOB NOT NULL
+                     );
+                     CREATE TABLE meeting_tickets (
+                         ticket_id TEXT PRIMARY KEY,
+                         secret BLOB NOT NULL,
+                         relay_url TEXT NOT NULL,
+                         label TEXT NOT NULL,
+                         created_at INTEGER NOT NULL,
+                         expires_at INTEGER NOT NULL,
+                         uses_total INTEGER NOT NULL DEFAULT 1,
+                         uses_consumed INTEGER NOT NULL DEFAULT 0,
+                         closed INTEGER NOT NULL DEFAULT 0
+                     );
+                     CREATE TABLE meeting_requests (request_id TEXT PRIMARY KEY);
+                     CREATE TABLE outgoing_invites (request_id TEXT PRIMARY KEY);
+                     INSERT INTO meeting_tickets
+                         (ticket_id, secret, relay_url, label, created_at, expires_at)
+                         VALUES ('01010101010101010101010101010101', zeroblob(32),
+                                 'https://relay.example', 'legacy', 1, 2);
+                     PRAGMA user_version = 2;",
+                )
+            })
+            .await
+            .unwrap();
+        store.db.clone().close().await.unwrap();
+        drop(store);
+
+        let reopened = MessageStore::open(root.clone(), key).await.unwrap();
+        assert_eq!(reopened.history(peer, 10).await.unwrap().len(), 1);
+        let legacy_ticket_count: i64 = reopened
+            .db
+            .call(|connection| {
+                connection.query_row("SELECT count(*) FROM meeting_tickets", [], |row| row.get(0))
+            })
+            .await
+            .unwrap();
+        assert_eq!(legacy_ticket_count, 0);
+        let has_relay_column: bool = reopened
+            .db
+            .call(|connection| -> rusqlite::Result<bool> {
+                let mut statement = connection.prepare("PRAGMA table_info(meeting_tickets)")?;
+                let names = statement.query_map([], |row| row.get::<_, String>(1))?;
+                Ok(names
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .contains(&"relay_url".to_owned()))
+            })
+            .await
+            .unwrap();
+        assert!(!has_relay_column);
+        reopened.db.clone().close().await.unwrap();
+        drop(reopened);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
     fn test_profile(name: &str) -> PalProfile {
         PalProfile {
             display_name: name.to_owned(),
             about_me: String::new(),
             created_at: 1,
         }
-    }
-
-    fn test_relay() -> RelayUrl {
-        "https://relay.example".parse().unwrap()
     }
 
     async fn test_meeting_store() -> (
@@ -1261,8 +1373,7 @@ mod tests {
         store
             .create_ticket(StoredTicket {
                 ticket_id: [1; 16],
-                secret: [2; 32],
-                relay_url: test_relay(),
+                secret: [2; 4],
                 label: "friends".to_owned(),
                 created_at: 1,
                 expires_at: 1_000,
@@ -1276,14 +1387,7 @@ mod tests {
         for id in [[3; 16], [4; 16]] {
             assert!(matches!(
                 store
-                    .insert_request(
-                        id,
-                        [1; 16],
-                        test_profile("Invitee"),
-                        addr.clone(),
-                        100,
-                        [2; 32]
-                    )
+                    .insert_request(id, test_profile("Invitee"), addr.clone(), 100, [2; 4])
                     .await
                     .unwrap(),
                 InsertRequestResult::Inserted
@@ -1291,14 +1395,7 @@ mod tests {
         }
         assert!(matches!(
             store
-                .insert_request(
-                    [3; 16],
-                    [1; 16],
-                    test_profile("Retry"),
-                    addr.clone(),
-                    2_000,
-                    [2; 32]
-                )
+                .insert_request([3; 16], test_profile("Retry"), addr.clone(), 2_000, [2; 4])
                 .await
                 .unwrap(),
             InsertRequestResult::Exists
@@ -1329,8 +1426,7 @@ mod tests {
         store
             .create_ticket(StoredTicket {
                 ticket_id: [11; 16],
-                secret: [12; 32],
-                relay_url: test_relay(),
+                secret: [12; 4],
                 label: "group".to_owned(),
                 created_at: 1,
                 expires_at: 100_000,
@@ -1346,11 +1442,10 @@ mod tests {
                 store
                     .insert_request(
                         [byte; 16],
-                        [11; 16],
                         test_profile("Invitee"),
                         addr.clone(),
                         10,
-                        [12; 32],
+                        [12; 4],
                     )
                     .await
                     .unwrap(),
@@ -1359,14 +1454,7 @@ mod tests {
         }
         assert!(matches!(
             store
-                .insert_request(
-                    [4; 16],
-                    [11; 16],
-                    test_profile("Invitee"),
-                    addr,
-                    10,
-                    [12; 32],
-                )
+                .insert_request([4; 16], test_profile("Invitee"), addr, 10, [12; 4],)
                 .await
                 .unwrap(),
             InsertRequestResult::Capped
@@ -1388,12 +1476,11 @@ mod tests {
     #[tokio::test]
     async fn inactive_tickets_are_kept_until_their_requests_are_cleaned_up() {
         let store = MeetingStore::open_in_memory().await.unwrap();
-        for ticket_id in [[31; 16], [32; 16]] {
+        for (ticket_id, secret) in [([31; 16], [33; 4]), ([32; 16], [34; 4])] {
             store
                 .create_ticket(StoredTicket {
                     ticket_id,
-                    secret: [33; 32],
-                    relay_url: test_relay(),
+                    secret,
                     label: "expired".to_owned(),
                     created_at: 1,
                     expires_at: 100,
@@ -1407,11 +1494,10 @@ mod tests {
         store
             .insert_request(
                 [34; 16],
-                [32; 16],
                 test_profile("Invitee"),
                 EndpointAddr::new(SecretKey::generate().public()),
                 10,
-                [33; 32],
+                [34; 4],
             )
             .await
             .unwrap();
@@ -1440,8 +1526,7 @@ mod tests {
         store
             .create_ticket(StoredTicket {
                 ticket_id: [36; 16],
-                secret: [37; 32],
-                relay_url: test_relay(),
+                secret: [37; 4],
                 label: "used up".to_owned(),
                 created_at: 1,
                 expires_at: 1_000_000,
@@ -1454,11 +1539,10 @@ mod tests {
         store
             .insert_request(
                 [38; 16],
-                [36; 16],
                 test_profile("Invitee"),
                 EndpointAddr::new(SecretKey::generate().public()),
                 10,
-                [37; 32],
+                [37; 4],
             )
             .await
             .unwrap();
@@ -1480,8 +1564,7 @@ mod tests {
         store
             .create_ticket(StoredTicket {
                 ticket_id: [21; 16],
-                secret: [22; 32],
-                relay_url: test_relay(),
+                secret: [22; 4],
                 label: "reopen".to_owned(),
                 created_at: 1,
                 expires_at: 5_000,
@@ -1493,7 +1576,7 @@ mod tests {
             .unwrap();
         let invite = OutgoingInvite {
             request_id: [23; 16],
-            ticket: "pal2pal://invite/example".to_owned(),
+            ticket: "compact-ticket".to_owned(),
             issuer_profile: test_profile("Issuer"),
             created_at: 2,
             give_up_at: 3_000,
@@ -1507,7 +1590,7 @@ mod tests {
         let meeting = reopened.meeting_store();
         assert_eq!(
             meeting.get_ticket([21; 16]).await.unwrap().unwrap().secret,
-            [22; 32]
+            [22; 4]
         );
         let saved = meeting.outgoing_invites().await.unwrap();
         assert_eq!(saved.len(), 1);

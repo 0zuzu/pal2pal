@@ -19,8 +19,8 @@ fn print_help() {
     println!("Commands:");
     println!("  id              Print this endpoint's id");
     println!("  ping <endpoint-id>  Ping another endpoint using its endpoint ID");
-    println!("  ticket [uses]  Print a meeting ticket; optionally set its use count");
-    println!("  meet <ticket>   Join a meeting and add the other endpoint as a Pal");
+    println!("  ticket [uses]  Print a compact meeting ticket; optionally set its use count");
+    println!("  meet <ticket>   Join with a meeting ticket and add the other endpoint as a Pal");
     println!("  message <endpoint-id>  Start or reconnect a conversation");
     println!("  send <endpoint-id> <message>  Queue a direct message");
     println!("  history <endpoint-id> [count]  Show recent messages (default: 50)");
@@ -169,19 +169,19 @@ pub async fn run() -> Result<()> {
                     Ok(summary) => println!(
                         "Meeting invite:\n{}",
                         summary
-                            .link
-                            .ok_or_else(|| anyhow!("created ticket has no active invite link"))?
+                            .ticket
+                            .ok_or_else(|| anyhow!("created ticket has no active invite ticket"))?
                     ),
                     Err(error) => println!("Meeting ticket unavailable: {error:#}"),
                 }
             }
             "meet" => {
-                let Some(link) = parts.next() else {
+                let Some(ticket) = parts.next() else {
                     println!("usage: meet <ticket>");
                     println!();
                     continue;
                 };
-                match core.meeting.open_invite(link).await {
+                match core.meeting.open_invite(ticket).await {
                     Ok(invite) => {
                         println!("Invite from {}. Accept? [y/N]", invite.profile.display_name);
                         print!("> ");

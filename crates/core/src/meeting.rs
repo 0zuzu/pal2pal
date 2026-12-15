@@ -5,9 +5,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use data_encoding::BASE32_NOPAD;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Signature,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, Signature,
     endpoint::{Connection, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
@@ -31,11 +31,11 @@ use crate::{
     wire,
 };
 
-pub const MEETING_ALPN: &[u8] = b"pal2pal/meeting/2";
+pub const MEETING_ALPN: &[u8] = b"pal2pal/meeting/3";
 
-const TICKET_SCHEME: &str = "pal2pal://invite/";
-const TICKET_VERSION: u8 = 1;
-const MAX_ENCODED_TICKET_LEN: usize = 1024;
+const ENDPOINT_ID_TICKET_LEN: usize = 43;
+const TICKET_SECRET_LEN: usize = 4;
+const MAX_TICKET_LEN: usize = ENDPOINT_ID_TICKET_LEN + TICKET_SECRET_LEN + 13;
 const MAX_PENDING_INVITES: usize = 64;
 const ENDPOINT_ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTGOING_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -43,7 +43,9 @@ const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBMIT_WAIT: Duration = Duration::from_secs(9);
 const SUBMIT_READ_TIMEOUT: Duration = Duration::from_secs(24);
-const SUBMIT_SIGNATURE_DOMAIN: &[u8] = b"pal2pal/meeting/submit-v1";
+const SUBMIT_SIGNATURE_DOMAIN: &[u8] = b"pal2pal/meeting/submit-v2";
+const AUTH_FAILURE_LIMIT: u32 = 60;
+const AUTH_FAILURE_LOCKOUT: Duration = Duration::from_secs(60);
 const OUTGOING_TTL: u64 = 25 * 60 * 60;
 const MEETING_HANDLER_TIMEOUT: Duration = Duration::from_secs(60);
 const MEETING_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
@@ -54,46 +56,59 @@ const CLOSE_CODE_NORMAL: u32 = 0;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InviteTicket {
-    pub v: u8,
     pub endpoint_id: EndpointId,
-    pub relay: RelayUrl,
-    pub ticket_id: [u8; 16],
-    pub secret: [u8; 32],
+    pub secret: String,
     pub expires_at: u64,
 }
 
 impl InviteTicket {
-    pub fn encode_link(&self) -> Result<String> {
-        if self.v != TICKET_VERSION {
-            bail!("unsupported meeting ticket version");
+    pub fn encode(&self) -> Result<String> {
+        if self.secret.len() != TICKET_SECRET_LEN
+            || !self.secret.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            bail!("invalid meeting ticket secret");
         }
-        Ok(format!(
-            "{TICKET_SCHEME}{}",
-            BASE32_NOPAD
-                .encode(&postcard::to_allocvec(self)?)
-                .to_ascii_lowercase()
-        ))
+        let expiry_minute = self.expires_at / 60;
+        if self.expires_at % 60 != 0 {
+            bail!("meeting ticket expiration must be minute-aligned");
+        }
+        let mut encoded = URL_SAFE_NO_PAD.encode(self.endpoint_id.as_bytes());
+        encoded.push_str(&self.secret);
+        encoded.push_str(&encode_base36(expiry_minute));
+        if encoded.len() > MAX_TICKET_LEN {
+            bail!("meeting ticket is too long");
+        }
+        Ok(encoded)
     }
 
-    pub fn decode_link(link: &str) -> Result<Self> {
-        let encoded = link
-            .trim()
-            .strip_prefix(TICKET_SCHEME)
-            .ok_or_else(|| anyhow!("not a Pal2Pal invite link"))?;
-        if encoded.is_empty()
-            || encoded.len() > MAX_ENCODED_TICKET_LEN
-            || !encoded
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
+    pub fn decode(encoded: &str) -> Result<Self> {
+        let encoded = encoded.trim();
+        if encoded.len() <= ENDPOINT_ID_TICKET_LEN + TICKET_SECRET_LEN
+            || encoded.len() > MAX_TICKET_LEN
+            || !encoded.is_ascii()
         {
             bail!("invalid meeting ticket encoding");
         }
-        let encoded = encoded.to_ascii_uppercase();
-        let ticket: Self = postcard::from_bytes(&BASE32_NOPAD.decode(encoded.as_bytes())?)?;
-        if ticket.v != TICKET_VERSION {
-            bail!("unsupported meeting ticket version");
+        let endpoint_text = &encoded[..ENDPOINT_ID_TICKET_LEN];
+        let secret_text =
+            &encoded[ENDPOINT_ID_TICKET_LEN..ENDPOINT_ID_TICKET_LEN + TICKET_SECRET_LEN];
+        if !secret_text.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            bail!("invalid meeting ticket secret");
         }
-        Ok(ticket)
+        let expiry_text = &encoded[ENDPOINT_ID_TICKET_LEN + TICKET_SECRET_LEN..];
+        let endpoint_bytes = URL_SAFE_NO_PAD.decode(endpoint_text)?;
+        let endpoint_bytes: [u8; 32] = endpoint_bytes
+            .try_into()
+            .map_err(|_| anyhow!("invalid meeting ticket endpoint ID"))?;
+        let expiry_minute = decode_base36(expiry_text)?;
+        let expires_at = expiry_minute
+            .checked_mul(60)
+            .ok_or_else(|| anyhow!("meeting ticket expiration overflow"))?;
+        Ok(Self {
+            endpoint_id: EndpointId::from_bytes(&endpoint_bytes)?,
+            secret: secret_text.to_owned(),
+            expires_at,
+        })
     }
 }
 
@@ -102,7 +117,7 @@ impl InviteTicket {
 pub struct TicketSummary {
     pub ticket_id: String,
     pub label: String,
-    pub link: Option<String>,
+    pub ticket: Option<String>,
     pub created_at: u64,
     pub expires_at: u64,
     pub expired: bool,
@@ -153,22 +168,18 @@ pub enum MeetingEvent {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 enum Request {
     Open {
-        ticket_id: [u8; 16],
-        secret: [u8; 32],
-        // Keep this in the v2 frame layout for compatibility with existing peers.
+        secret: [u8; 4],
         request_id: [u8; 16],
     },
     Submit {
-        ticket_id: [u8; 16],
-        secret: [u8; 32],
+        secret: [u8; 4],
         request_id: [u8; 16],
         profile: PalProfile,
         main_addr: EndpointAddr,
         signature: Signature,
     },
     Ack {
-        ticket_id: [u8; 16],
-        secret: [u8; 32],
+        secret: [u8; 4],
         request_id: [u8; 16],
     },
 }
@@ -195,6 +206,12 @@ struct MeetingServer {
     protocol_guard: ProtocolGuardControl,
 }
 
+#[derive(Default)]
+struct AuthFailures {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
 type OutgoingTasks = HashMap<[u8; 16], (EndpointId, watch::Sender<bool>)>;
 
 struct MeetingInner {
@@ -214,6 +231,7 @@ struct MeetingInner {
     invites: Mutex<HashMap<[u8; 16], PendingInvite>>,
     request_changed: Notify,
     decision_lock: Mutex<()>,
+    auth_failures: Mutex<AuthFailures>,
     outgoing_tasks: Mutex<OutgoingTasks>,
     events: broadcast::Sender<MeetingEvent>,
 }
@@ -265,6 +283,7 @@ impl MeetingService {
             invites: Mutex::new(HashMap::new()),
             request_changed: Notify::new(),
             decision_lock: Mutex::new(()),
+            auth_failures: Mutex::new(AuthFailures::default()),
             outgoing_tasks: Mutex::new(HashMap::new()),
             events,
         });
@@ -330,8 +349,13 @@ impl MeetingService {
             bail!("ticket uses and lifetime must be greater than zero");
         }
         let created_at = unix_now()?;
-        let expires_at = created_at
+        let expiry_seconds = created_at
             .checked_add(ttl)
+            .ok_or_else(|| anyhow!("meeting ticket expiration overflow"))?;
+        let expires_at = expiry_seconds
+            .checked_add(59)
+            .map(|seconds| seconds / 60)
+            .and_then(|minute| minute.checked_mul(60))
             .ok_or_else(|| anyhow!("meeting ticket expiration overflow"))?;
 
         let _lifecycle_lock = self.inner.lifecycle_lock.lock().await;
@@ -341,19 +365,21 @@ impl MeetingService {
         if *self.inner.shutdown.borrow() {
             bail!("meeting service is shutting down");
         }
-        let relay = endpoint_addr
-            .relay_urls()
-            .next()
-            .cloned()
-            .ok_or_else(|| anyhow!("meeting endpoint has no home relay"))?;
         let mut ticket_id = [0; 16];
-        let mut secret = [0; 32];
         rand::rng().fill_bytes(&mut ticket_id);
-        rand::rng().fill_bytes(&mut secret);
+        let mut secret = None;
+        for _ in 0..32 {
+            let candidate = generate_secret();
+            if !self.inner.store.meeting_secret_exists(candidate).await? {
+                secret = Some(candidate);
+                break;
+            }
+        }
+        let secret =
+            secret.ok_or_else(|| anyhow!("could not generate a unique meeting ticket secret"))?;
         let stored_ticket = StoredTicket {
             ticket_id,
             secret,
-            relay_url: relay,
             label,
             created_at,
             expires_at,
@@ -454,8 +480,8 @@ impl MeetingService {
         reconcile(&self.inner).await
     }
 
-    pub async fn open_invite(&self, link: &str) -> Result<OpenInvite> {
-        let ticket = InviteTicket::decode_link(link)?;
+    pub async fn open_invite(&self, encoded_ticket: &str) -> Result<OpenInvite> {
+        let ticket = InviteTicket::decode(encoded_ticket)?;
         if ticket.expires_at <= unix_now()? {
             bail!("meeting invite has expired");
         }
@@ -467,7 +493,6 @@ impl MeetingService {
             _ = shutdown.changed() => bail!("meeting service is shutting down"),
             result = create_dialer_endpoint(self.inner.shutdown.subscribe(), None) => result?,
         };
-        let addr = EndpointAddr::new(ticket.endpoint_id).with_relay_url(ticket.relay.clone());
         let mut request_id = [0; 16];
         rand::rng().fill_bytes(&mut request_id);
         let result = tokio::select! {
@@ -475,7 +500,7 @@ impl MeetingService {
             result = async {
                 let connection = tokio::time::timeout(
                     OUTGOING_CONNECT_TIMEOUT,
-                    endpoint.connect(addr, MEETING_ALPN),
+                    endpoint.connect(EndpointAddr::new(ticket.endpoint_id), MEETING_ALPN),
                 )
                 .await
                 .map_err(|_| anyhow!("timed out connecting to the meeting endpoint"))?
@@ -484,8 +509,7 @@ impl MeetingService {
                 send_frame(
                     &mut send,
                     &Request::Open {
-                        ticket_id: ticket.ticket_id,
-                        secret: ticket.secret,
+                        secret: ticket.secret.as_bytes().try_into()?,
                         request_id,
                     },
                 )
@@ -548,7 +572,7 @@ impl MeetingService {
         rand::rng().fill_bytes(&mut request_id);
         let row = OutgoingInvite {
             request_id,
-            ticket: invite.ticket.encode_link()?,
+            ticket: invite.ticket.encode()?,
             issuer_profile: invite.profile,
             created_at,
             give_up_at,
@@ -597,7 +621,7 @@ impl MeetingService {
         let canceled = outgoing
             .into_iter()
             .filter(|invite| {
-                InviteTicket::decode_link(&invite.ticket)
+                InviteTicket::decode(&invite.ticket)
                     .is_ok_and(|ticket| ticket.endpoint_id == remote)
             })
             .map(|invite| invite.request_id)
@@ -703,10 +727,8 @@ async fn handle_connection(inner: &Arc<MeetingInner>, connection: &Connection) -
     let (mut send, mut receive) = connection.accept_bi().await?;
     let request = receive_frame(&mut receive).await?;
     let response = match request {
-        Request::Open {
-            ticket_id, secret, ..
-        } => {
-            if let Some(ticket) = authenticated_ticket(inner, ticket_id, secret).await? {
+        Request::Open { secret, .. } => {
+            if let Some(ticket) = authenticated_ticket(inner, secret).await? {
                 if !ticket.is_openable(unix_now()?) {
                     Response::Rejected
                 } else {
@@ -719,24 +741,14 @@ async fn handle_connection(inner: &Arc<MeetingInner>, connection: &Connection) -
             }
         }
         Request::Submit {
-            ticket_id,
             secret,
             request_id,
             profile,
             main_addr,
             signature,
-        } => {
-            submit_request(
-                inner, ticket_id, secret, request_id, profile, main_addr, signature,
-            )
-            .await?
-        }
-        Request::Ack {
-            ticket_id,
-            secret,
-            request_id,
-        } => {
-            if let Some(ticket) = authenticated_ticket(inner, ticket_id, secret).await? {
+        } => submit_request(inner, secret, request_id, profile, main_addr, signature).await?,
+        Request::Ack { secret, request_id } => {
+            if let Some(ticket) = authenticated_ticket(inner, secret).await? {
                 if inner
                     .store
                     .get_request(request_id)
@@ -761,31 +773,30 @@ async fn handle_connection(inner: &Arc<MeetingInner>, connection: &Connection) -
 
 async fn submit_request(
     inner: &Arc<MeetingInner>,
-    ticket_id: [u8; 16],
-    secret: [u8; 32],
+    secret: [u8; 4],
     request_id: [u8; 16],
     profile: PalProfile,
     main_addr: EndpointAddr,
     signature: Signature,
 ) -> Result<Response> {
     if let Some(existing) = inner.store.get_request(request_id).await? {
-        if existing.ticket_id != ticket_id
-            || authenticated_ticket(inner, ticket_id, secret)
-                .await?
-                .is_none()
-        {
+        let Some(ticket) = authenticated_ticket(inner, secret).await? else {
+            return Ok(Response::Rejected);
+        };
+        if existing.ticket_id != ticket.ticket_id {
             return Ok(Response::Rejected);
         }
         return wait_for_decision(inner, existing).await;
     }
 
-    let Some(ticket) = authenticated_ticket(inner, ticket_id, secret).await? else {
+    let Some(ticket) = authenticated_ticket(inner, secret).await? else {
         return Ok(Response::Rejected);
     };
     if !ticket.is_openable(unix_now()?) {
         return Ok(Response::Rejected);
     }
-    let message = submit_signature_message(ticket_id, request_id);
+    let ticket_id = ticket.ticket_id;
+    let message = submit_signature_message(secret, request_id);
     if main_addr.id.verify(&message, &signature).is_err() {
         return Ok(Response::Rejected);
     }
@@ -793,14 +804,7 @@ async fn submit_request(
     let now = unix_now()?;
     match inner
         .store
-        .insert_request(
-            request_id,
-            ticket_id,
-            profile.clone(),
-            main_addr,
-            now,
-            secret,
-        )
+        .insert_request(request_id, profile.clone(), main_addr, now, secret)
         .await?
     {
         InsertRequestResult::Rejected | InsertRequestResult::Capped => {
@@ -861,14 +865,32 @@ fn decision_response(inner: &MeetingInner, request: StoredRequest) -> Response {
 
 async fn authenticated_ticket(
     inner: &MeetingInner,
-    ticket_id: [u8; 16],
-    secret: [u8; 32],
+    secret: [u8; 4],
 ) -> Result<Option<StoredTicket>> {
-    let ticket = inner.store.get_ticket(ticket_id).await?;
-    match ticket {
-        Some(ticket) if bool::from(ticket.secret.ct_eq(&secret)) => Ok(Some(ticket)),
-        _ => Ok(None),
+    let mut failures = inner.auth_failures.lock().await;
+    if let Some(locked_until) = failures.locked_until {
+        if Instant::now() < locked_until {
+            let _ = [0; 4].ct_eq(&secret);
+            return Ok(None);
+        }
+        failures.locked_until = None;
+        failures.failures = 0;
     }
+    let ticket = inner.store.get_ticket_by_secret(secret).await?;
+    if let Some(ticket) = ticket {
+        if bool::from(ticket.secret.ct_eq(&secret)) {
+            failures.failures = 0;
+            return Ok(Some(ticket));
+        }
+    }
+    failures.failures = failures.failures.saturating_add(1);
+    if failures.failures >= AUTH_FAILURE_LIMIT {
+        failures.locked_until = Some(Instant::now() + AUTH_FAILURE_LOCKOUT);
+        inner
+            .monitor
+            .log("meeting endpoint rate limit engaged after repeated invalid ticket secrets");
+    }
+    Ok(None)
 }
 
 impl StoredTicket {
@@ -876,15 +898,12 @@ impl StoredTicket {
         !self.closed && self.expires_at > now && self.uses_consumed < self.uses_total
     }
 
-    fn to_invite(&self, endpoint_id: EndpointId) -> InviteTicket {
-        InviteTicket {
-            v: TICKET_VERSION,
+    fn to_invite(&self, endpoint_id: EndpointId) -> Result<InviteTicket> {
+        Ok(InviteTicket {
             endpoint_id,
-            relay: self.relay_url.clone(),
-            ticket_id: self.ticket_id,
-            secret: self.secret,
+            secret: String::from_utf8(self.secret.to_vec())?,
             expires_at: self.expires_at,
-        }
+        })
     }
 }
 
@@ -895,17 +914,17 @@ fn summarize_ticket(
 ) -> Result<TicketSummary> {
     let expired = ticket.expires_at <= now;
     let closed = ticket.closed || ticket.uses_consumed >= ticket.uses_total;
-    let link = if !ticket.is_openable(now) {
+    let encoded_ticket = if !ticket.is_openable(now) {
         None
     } else {
         endpoint_id
-            .map(|endpoint_id| ticket.to_invite(endpoint_id).encode_link())
+            .map(|endpoint_id| ticket.to_invite(endpoint_id)?.encode())
             .transpose()?
     };
     Ok(TicketSummary {
         ticket_id: hex::encode(ticket.ticket_id),
         label: ticket.label,
-        link,
+        ticket: encoded_ticket,
         created_at: ticket.created_at,
         expires_at: ticket.expires_at,
         expired,
@@ -1139,7 +1158,7 @@ async fn spawn_outgoing(inner: &Arc<MeetingInner>, invite: OutgoingInvite) -> Re
     {
         return Ok(());
     }
-    let ticket = match InviteTicket::decode_link(&invite.ticket) {
+    let ticket = match InviteTicket::decode(&invite.ticket) {
         Ok(ticket) => ticket,
         Err(error) => {
             inner
@@ -1182,7 +1201,7 @@ async fn run_outgoing(
     invite: OutgoingInvite,
     peer_shutdown: watch::Receiver<bool>,
 ) {
-    let ticket = match InviteTicket::decode_link(&invite.ticket) {
+    let ticket = match InviteTicket::decode(&invite.ticket) {
         Ok(ticket) => ticket,
         Err(error) => {
             inner
@@ -1292,11 +1311,12 @@ async fn submit_once(
     ticket: &InviteTicket,
     request_id: [u8; 16],
 ) -> Result<Response> {
-    let addr = EndpointAddr::new(ticket.endpoint_id).with_relay_url(ticket.relay.clone());
+    let addr = EndpointAddr::new(ticket.endpoint_id);
     let main_addr = inner.main_endpoint.addr();
+    let secret: [u8; 4] = ticket.secret.as_bytes().try_into()?;
     let signature = inner
         .local_secret_key
-        .sign(&submit_signature_message(ticket.ticket_id, request_id));
+        .sign(&submit_signature_message(secret, request_id));
     let connection = timeout(
         OUTGOING_CONNECT_TIMEOUT,
         endpoint.connect(addr, MEETING_ALPN),
@@ -1309,8 +1329,7 @@ async fn submit_once(
         send_frame(
             &mut send,
             &Request::Submit {
-                ticket_id: ticket.ticket_id,
-                secret: ticket.secret,
+                secret,
                 request_id,
                 profile: inner.local_profile.clone(),
                 main_addr,
@@ -1327,7 +1346,8 @@ async fn submit_once(
 }
 
 async fn send_ack(endpoint: &Endpoint, ticket: &InviteTicket, request_id: [u8; 16]) -> Result<()> {
-    let addr = EndpointAddr::new(ticket.endpoint_id).with_relay_url(ticket.relay.clone());
+    let addr = EndpointAddr::new(ticket.endpoint_id);
+    let secret: [u8; 4] = ticket.secret.as_bytes().try_into()?;
     let connection = timeout(
         OUTGOING_CONNECT_TIMEOUT,
         endpoint.connect(addr, MEETING_ALPN),
@@ -1336,15 +1356,7 @@ async fn send_ack(endpoint: &Endpoint, ticket: &InviteTicket, request_id: [u8; 1
     .map_err(|_| anyhow!("timed out connecting to meeting endpoint"))??;
     let response = async {
         let (mut send, mut receive) = connection.open_bi().await?;
-        send_frame(
-            &mut send,
-            &Request::Ack {
-                ticket_id: ticket.ticket_id,
-                secret: ticket.secret,
-                request_id,
-            },
-        )
-        .await?;
+        send_frame(&mut send, &Request::Ack { secret, request_id }).await?;
         send.finish()?;
         receive_frame(&mut receive).await
     }
@@ -1424,12 +1436,67 @@ async fn receive_frame_with_timeout<T: for<'de> Deserialize<'de>>(
     .map_err(|_| anyhow!("meeting protocol read timed out"))?
 }
 
-fn submit_signature_message(ticket_id: [u8; 16], request_id: [u8; 16]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(SUBMIT_SIGNATURE_DOMAIN.len() + 32);
+fn submit_signature_message(secret: [u8; 4], request_id: [u8; 16]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(SUBMIT_SIGNATURE_DOMAIN.len() + 20);
     message.extend_from_slice(SUBMIT_SIGNATURE_DOMAIN);
-    message.extend_from_slice(&ticket_id);
+    message.extend_from_slice(&secret);
     message.extend_from_slice(&request_id);
     message
+}
+
+fn generate_secret() -> [u8; 4] {
+    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut secret = [0; 4];
+    let mut filled = 0;
+    let mut random = [0; 8];
+    let mut rng = rand::rng();
+    while filled < secret.len() {
+        rng.fill_bytes(&mut random);
+        for byte in random {
+            if byte < 248 {
+                secret[filled] = ALPHABET[(byte % ALPHABET.len() as u8) as usize];
+                filled += 1;
+                if filled == secret.len() {
+                    break;
+                }
+            }
+        }
+    }
+    secret
+}
+
+fn encode_base36(mut value: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut encoded = Vec::new();
+    loop {
+        encoded.push(DIGITS[(value % 36) as usize] as char);
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    encoded.into_iter().rev().collect()
+}
+
+fn decode_base36(encoded: &str) -> Result<u64> {
+    if encoded.is_empty()
+        || !encoded
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'z').contains(&byte))
+    {
+        bail!("invalid meeting ticket expiration");
+    }
+    encoded.bytes().try_fold(0u64, |value, byte| {
+        let digit = match byte {
+            b'0'..=b'9' => u64::from(byte - b'0'),
+            b'a'..=b'z' => u64::from(byte - b'a' + 10),
+            _ => unreachable!(),
+        };
+        value
+            .checked_mul(36)
+            .and_then(|value| value.checked_add(digit))
+            .ok_or_else(|| anyhow!("meeting ticket expiration overflow"))
+    })
 }
 
 fn request_summary(request: StoredRequest) -> PendingRequestSummary {
@@ -1515,6 +1582,7 @@ mod tests {
                 invites: Mutex::new(HashMap::new()),
                 request_changed: Notify::new(),
                 decision_lock: Mutex::new(()),
+                auth_failures: Mutex::new(AuthFailures::default()),
                 outgoing_tasks: Mutex::new(HashMap::new()),
                 events,
             }),
@@ -1522,11 +1590,10 @@ mod tests {
         )
     }
 
-    fn test_ticket(id: [u8; 16], secret: [u8; 32], expiry: u64) -> StoredTicket {
+    fn test_ticket(id: [u8; 16], secret: [u8; 4], expiry: u64) -> StoredTicket {
         StoredTicket {
             ticket_id: id,
             secret,
-            relay_url: "https://relay.example".parse().unwrap(),
             label: "test".to_owned(),
             created_at: 1,
             expires_at: expiry,
@@ -1575,25 +1642,22 @@ mod tests {
             inner: inner.clone(),
         };
         let profile = inner.local_profile.clone();
-        let ticket = |id| InviteTicket {
-            v: TICKET_VERSION,
+        let ticket = |secret: &str| InviteTicket {
             endpoint_id: inner.main_endpoint.id(),
-            relay: "https://relay.example".parse().unwrap(),
-            ticket_id: id,
-            secret: [id[0]; 32],
-            expires_at: u64::MAX,
+            secret: secret.to_owned(),
+            expires_at: 120,
         };
         inner.invites.lock().await.insert(
             [1; 16],
             PendingInvite {
-                ticket: ticket([1; 16]),
+                ticket: ticket("Ab12"),
                 profile: profile.clone(),
             },
         );
         inner.invites.lock().await.insert(
             [2; 16],
             PendingInvite {
-                ticket: ticket([2; 16]),
+                ticket: ticket("Cd34"),
                 profile,
             },
         );
@@ -1629,40 +1693,45 @@ mod tests {
     }
 
     #[test]
-    fn ticket_link_round_trips_with_relay_only_addressing() {
+    fn compact_ticket_round_trips_and_rejects_malformed_values() {
         let ticket = InviteTicket {
-            v: TICKET_VERSION,
             endpoint_id: SecretKey::generate().public(),
-            relay: "https://relay.example".parse().unwrap(),
-            ticket_id: [3; 16],
-            secret: [4; 32],
-            expires_at: 123,
+            secret: "aB09".to_owned(),
+            expires_at: 123_456_780,
         };
-        let link = ticket.encode_link().unwrap();
-        assert!(link.starts_with(TICKET_SCHEME));
-        assert!(
-            link[TICKET_SCHEME.len()..]
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
-        );
-        assert_eq!(InviteTicket::decode_link(&link).unwrap(), ticket);
-        assert!(InviteTicket::decode_link(&format!("{link}=")).is_err());
+        let encoded = ticket.encode().unwrap();
         assert_eq!(
-            test_ticket(ticket.ticket_id, ticket.secret, ticket.expires_at)
-                .to_invite(ticket.endpoint_id),
-            ticket
+            encoded.len(),
+            ENDPOINT_ID_TICKET_LEN
+                + TICKET_SECRET_LEN
+                + encode_base36(ticket.expires_at / 60).len()
+        );
+        assert_eq!(InviteTicket::decode(&encoded).unwrap(), ticket);
+        assert!(InviteTicket::decode(&format!("{encoded}=")).is_err());
+        assert!(
+            InviteTicket::decode(&format!("{}bad!", &encoded[..ENDPOINT_ID_TICKET_LEN + 4]))
+                .is_err()
+        );
+        assert!(
+            InviteTicket::decode(&format!("{}aB09!", &encoded[..ENDPOINT_ID_TICKET_LEN])).is_err()
+        );
+        assert!(
+            InviteTicket::decode(&format!(
+                "{}aB09zzzzzzzzzzzz",
+                &encoded[..ENDPOINT_ID_TICKET_LEN]
+            ))
+            .is_err()
         );
     }
 
     #[test]
     fn submit_signature_round_trips_and_is_bound_to_ticket_and_request() {
         let secret_key = SecretKey::generate();
-        let ticket_id = [9; 16];
+        let secret = *b"Ab12";
         let request_id = [10; 16];
-        let signature = secret_key.sign(&submit_signature_message(ticket_id, request_id));
+        let signature = secret_key.sign(&submit_signature_message(secret, request_id));
         let request = Request::Submit {
-            ticket_id,
-            secret: [11; 32],
+            secret,
             request_id,
             profile: PalProfile {
                 display_name: "Invitee".to_owned(),
@@ -1675,7 +1744,7 @@ mod tests {
         let encoded = postcard::to_allocvec(&request).unwrap();
         let decoded: Request = postcard::from_bytes(&encoded).unwrap();
         let Request::Submit {
-            ticket_id: decoded_ticket_id,
+            secret: decoded_secret,
             request_id: decoded_request_id,
             main_addr,
             signature,
@@ -1684,32 +1753,32 @@ mod tests {
         else {
             panic!("expected a Submit request");
         };
-        assert_eq!(decoded_ticket_id, ticket_id);
+        assert_eq!(decoded_secret, secret);
         assert_eq!(decoded_request_id, request_id);
         assert!(
             main_addr
                 .id
-                .verify(&submit_signature_message(ticket_id, request_id), &signature)
+                .verify(&submit_signature_message(secret, request_id), &signature)
                 .is_ok()
         );
         assert!(
             main_addr
                 .id
-                .verify(&submit_signature_message(ticket_id, [12; 16]), &signature)
+                .verify(&submit_signature_message(*b"Ab13", request_id), &signature)
                 .is_err()
         );
     }
 
     #[test]
-    fn expired_ticket_summary_never_contains_a_link() {
+    fn expired_ticket_summary_never_contains_a_ticket() {
         let summary = summarize_ticket(
-            test_ticket([7; 16], [8; 32], 10),
+            test_ticket([7; 16], *b"Abcd", 10),
             Some(SecretKey::generate().public()),
             10,
         )
         .unwrap();
         assert!(summary.expired);
-        assert!(summary.link.is_none());
+        assert!(summary.ticket.is_none());
     }
 
     #[test]
@@ -1735,35 +1804,29 @@ mod tests {
         let (inner, root) = test_inner().await;
         inner
             .store
-            .create_ticket(test_ticket([1; 16], [2; 32], i64::MAX as u64))
+            .create_ticket(test_ticket([1; 16], [2; 4], i64::MAX as u64))
             .await
             .unwrap();
         inner
             .store
-            .create_ticket(test_ticket([3; 16], [4; 32], 1))
+            .create_ticket(test_ticket([3; 16], [4; 4], 1))
             .await
             .unwrap();
         inner
             .store
-            .create_ticket(test_ticket([5; 16], [6; 32], i64::MAX as u64))
+            .create_ticket(test_ticket([5; 16], [6; 4], i64::MAX as u64))
             .await
             .unwrap();
 
         assert!(
-            authenticated_ticket(&inner, [1; 16], [9; 32])
+            authenticated_ticket(&inner, [9; 4])
                 .await
                 .unwrap()
                 .is_none()
         );
-        let expired = authenticated_ticket(&inner, [3; 16], [4; 32])
-            .await
-            .unwrap()
-            .unwrap();
+        let expired = authenticated_ticket(&inner, [4; 4]).await.unwrap().unwrap();
         assert!(!expired.is_openable(2));
-        let mut exhausted = authenticated_ticket(&inner, [5; 16], [6; 32])
-            .await
-            .unwrap()
-            .unwrap();
+        let mut exhausted = authenticated_ticket(&inner, [6; 4]).await.unwrap().unwrap();
         exhausted.uses_consumed = 1;
         assert!(!exhausted.is_openable(2));
         inner.main_endpoint.close().await;
@@ -1779,7 +1842,7 @@ mod tests {
         let request_id = [42; 16];
         inner
             .store
-            .create_ticket(test_ticket(ticket_id, [43; 32], now + 60))
+            .create_ticket(test_ticket(ticket_id, [43; 4], now + 60))
             .await
             .unwrap();
 
@@ -1787,8 +1850,7 @@ mod tests {
         let other_key = SecretKey::generate();
         let response = submit_request(
             &inner,
-            ticket_id,
-            [43; 32],
+            [43; 4],
             request_id,
             PalProfile {
                 display_name: "Claimed profile".to_owned(),
@@ -1796,7 +1858,7 @@ mod tests {
                 created_at: now,
             },
             EndpointAddr::new(claimed_key.public()),
-            other_key.sign(&submit_signature_message(ticket_id, request_id)),
+            other_key.sign(&submit_signature_message([43; 4], request_id)),
         )
         .await
         .unwrap();
@@ -1812,7 +1874,7 @@ mod tests {
     async fn bad_auth_attempts_do_not_lock_out_valid_tickets() {
         let (inner, root) = test_inner().await;
         let ticket_id = [21; 16];
-        let ticket_secret = [22; 32];
+        let ticket_secret = [22; 4];
         inner
             .store
             .create_ticket(test_ticket(
@@ -1848,8 +1910,7 @@ mod tests {
                 send_frame(
                     &mut send,
                     &Request::Open {
-                        ticket_id,
-                        secret: [attempt; 32],
+                        secret: [attempt; 4],
                         request_id: [attempt; 16],
                     },
                 )
@@ -1866,7 +1927,6 @@ mod tests {
             send_frame(
                 &mut send,
                 &Request::Open {
-                    ticket_id,
                     secret: ticket_secret,
                     request_id: [3; 16],
                 },
@@ -1901,24 +1961,24 @@ mod tests {
         let invitee_secret_key = SecretKey::generate();
         let addr = EndpointAddr::new(invitee_secret_key.public());
 
-        for (ticket_id, request_id, accept) in
-            [([11; 16], [12; 16], true), ([13; 16], [14; 16], false)]
-        {
+        for (ticket_id, request_id, accept, ticket_secret) in [
+            ([11; 16], [12; 16], true, [15; 4]),
+            ([13; 16], [14; 16], false, [16; 4]),
+        ] {
             inner
                 .store
-                .create_ticket(test_ticket(ticket_id, [15; 32], now + 60))
+                .create_ticket(test_ticket(ticket_id, ticket_secret, now + 60))
                 .await
                 .unwrap();
             let request_inner = inner.clone();
             let request_profile = profile.clone();
             let request_addr = addr.clone();
             let request_signature =
-                invitee_secret_key.sign(&submit_signature_message(ticket_id, request_id));
+                invitee_secret_key.sign(&submit_signature_message(ticket_secret, request_id));
             let mut request = tokio::spawn(async move {
                 submit_request(
                     &request_inner,
-                    ticket_id,
-                    [15; 32],
+                    ticket_secret,
                     request_id,
                     request_profile,
                     request_addr,
@@ -1958,12 +2018,12 @@ mod tests {
                 assert!(matches!(
                     submit_request(
                         &inner,
-                        ticket_id,
-                        [15; 32],
+                        ticket_secret,
                         request_id,
                         profile.clone(),
                         addr.clone(),
-                        invitee_secret_key.sign(&submit_signature_message(ticket_id, request_id)),
+                        invitee_secret_key
+                            .sign(&submit_signature_message(ticket_secret, request_id)),
                     )
                     .await
                     .unwrap(),

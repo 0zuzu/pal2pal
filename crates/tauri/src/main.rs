@@ -246,10 +246,10 @@ async fn decline_meeting_request(
 }
 
 #[tauri::command]
-async fn open_invite(state: State<'_, AppState>, link: String) -> Result<OpenInvite, String> {
+async fn open_invite(state: State<'_, AppState>, ticket: String) -> Result<OpenInvite, String> {
     let core = running_core(&state).await?;
     core.meeting
-        .open_invite(&link)
+        .open_invite(&ticket)
         .await
         .map_err(|error| format!("{error:#}"))
 }
