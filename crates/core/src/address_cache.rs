@@ -833,6 +833,7 @@ mod tests {
                 .is_empty()
         );
         let pal = Pal {
+            pal_id: crate::pal_id::PalId::new(),
             endpoint_id,
             profile: PalProfile {
                 display_name: "Pal".to_owned(),
@@ -889,6 +890,7 @@ mod tests {
             });
 
         let pal = Pal {
+            pal_id: crate::pal_id::PalId::new(),
             endpoint_id,
             profile: PalProfile {
                 display_name: "Pal".to_owned(),

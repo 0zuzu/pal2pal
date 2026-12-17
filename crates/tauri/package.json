@@ -1,0 +1,24 @@
+{
+  "name": "pal2pal-tauri-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "ui:preview": "vite --host 127.0.0.1 --port 1421 --strictPort --open /?preview=offline",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "build": "npm run check && vite build"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.9.0",
+    "@tauri-apps/plugin-dialog": "^2.4.0"
+  },
+  "devDependencies": {
+    "@tsconfig/svelte": "^5.0.5",
+    "@sveltejs/vite-plugin-svelte": "^5.1.1",
+    "svelte": "^5.39.0",
+    "svelte-check": "^4.3.2",
+    "typescript": "^5.9.2",
+    "vite": "^6.4.6"
+  }
+}

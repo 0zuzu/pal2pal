@@ -56,8 +56,6 @@ impl Default for NetworkConfig {
 pub struct FilesConfig {
     /// None = use the platform's default downloads folder.
     pub download_dir: Option<PathBuf>,
-    /// Restore saved file offers when the transfer service starts.
-    pub auto_reinstate_offers: bool,
     /// Resume unfinished downloads when the transfer service starts.
     pub auto_resume_downloads: bool,
 }
@@ -66,7 +64,6 @@ impl Default for FilesConfig {
     fn default() -> Self {
         Self {
             download_dir: None,
-            auto_reinstate_offers: true,
             auto_resume_downloads: true,
         }
     }
@@ -235,7 +232,7 @@ mod tests {
     fn unfinished_downloads_resume_by_default_and_in_older_settings_files() {
         assert!(Config::default().files.auto_resume_downloads);
 
-        let config = Config::parse("[files]\nauto_reinstate_offers = true\n").unwrap();
+        let config = Config::parse("[files]\nauto_reinstate_offers = false\n").unwrap();
         assert!(config.files.auto_resume_downloads);
     }
 

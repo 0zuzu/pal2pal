@@ -1,19 +1,17 @@
-//! File transfer between Pals (milestone 1: driven from the CLI).
+//! File transfer between Pals.
 //!
 //! The bytes move with iroh-blobs; this module is the glue around it.
 //!
 //! * **Main store**: one persistent iroh-blobs `FsStore` that only knows the files WE share
 //!   (hashes and hash trees, never copies of the files). Files are identified by their
 //!   BLAKE3 hash, and data is verified while it streams in.
-//! * **Sharing** (sender): `share` hashes the file and registers an *offer*. Offers and
-//!   their paths are persisted in the blob-store folder and, by default, reinstated when
-//!   the service starts. With `ImportMode::TryReference` the store points at your original
-//!   file instead of copying it, so the file must stay where it is, unchanged, while shared.
-//! * **Offer**: a small description (id, hash, size, name). On the CLI it travels as a
-//!   copy/paste *ticket* that also says who made it. In the next milestone the same `Offer`
-//!   will travel inside a chat frame instead.
-//! * **Gate** (sender): the blobs protocol is open to Pals only (see `AuthorizationHook`).
-//!   On top of that, `offer_gate` answers a request only if its hash belongs to an active
+//! * **Sharing** (sender): `share` hashes the file and registers an *offer*. Offer metadata
+//!   and paths are persisted in the blob-store folder; Pal-specific grants are persisted in
+//!   the encrypted message database. With `ImportMode::TryReference` the store points at your
+//!   original file instead of copying it, so the file must stay where it is, unchanged, while shared.
+//! * **Offer**: a small description (id, hash, size, name) sent as a chat attachment.
+//! * **Gate** (sender): the blobs protocol is open to Pals only. On top of that,
+//!   `offer_gate` answers only when the requesting Pal has a persisted grant for an active
 //!   offer, so `unshare` really stops the sharing.
 //! * **Downloading** (receiver): `get` runs a background task. Each download gets its own
 //!   small temporary store, placed so that the finished file can be MOVED (renamed, not
@@ -43,7 +41,7 @@
 //! shared file's hash data while it is shared, and everything untagged is garbage-collected.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -82,9 +80,13 @@ use crate::{
     address_cache::{PalAddressBuilder, PeerAddressCache, unix_now},
     identity,
     monitor::Monitor,
-    offers::{Offer, OfferRegistry, OutgoingOffer, new_offer_id, offer_tag},
+    offers::{
+        MAX_PASTED_MEDIA_BYTES, Offer, OfferRegistry, OutgoingOffer, new_offer_id, offer_tag,
+    },
+    pal_id::PalId,
     pals::Pals,
     protocol_guard::is_peer_authorization_rejection,
+    storage::MessageStore,
     task_supervisor::TaskSupervisor,
 };
 
@@ -92,12 +94,13 @@ pub use crate::offers::{OfferId, OfferTicket, short_id, short_id as short_offer_
 
 pub(crate) struct TransferStartOptions<'a> {
     pub(crate) endpoint: Endpoint,
+    pub(crate) local_pal_id: PalId,
     pub(crate) pals: Arc<RwLock<Pals>>,
     pub(crate) address_cache: Arc<RwLock<PeerAddressCache>>,
+    pub(crate) message_store: Arc<MessageStore>,
     pub(crate) monitor: Monitor,
     pub(crate) store_dir: &'a Path,
     pub(crate) configured_download_dir: Option<&'a Path>,
-    pub(crate) auto_reinstate_offers: bool,
     pub(crate) auto_resume_downloads: bool,
     pub(crate) task_supervisor: Arc<TaskSupervisor>,
 }
@@ -112,7 +115,7 @@ const BLOB_STORE_DIR_ENV: &str = "PAL2PAL_BLOB_STORE_DIR";
 const DOWNLOAD_DIR_ENV: &str = "PAL2PAL_DOWNLOAD_DIR";
 const OFFER_MANIFEST_FILE_NAME: &str = "offers.json";
 const OFFER_MANIFEST_VERSION: u32 = 1;
-const DOWNLOAD_MANIFEST_FILE_NAME: &str = "downloads.json";
+const DOWNLOAD_MANIFEST_FILE_NAME: &str = "downloads-v2.json";
 const DOWNLOAD_MANIFEST_VERSION: u32 = 1;
 const DOWNLOAD_RETRY_BACKOFF_SECS: [u64; 6] = [2, 5, 15, 30, 60, 300];
 
@@ -162,7 +165,7 @@ struct DownloadManifest {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct DownloadKey {
-    from: EndpointId,
+    from: PalId,
     offer_id: OfferId,
 }
 
@@ -230,7 +233,8 @@ impl DownloadState {
 #[derive(Clone, Debug)]
 pub struct DownloadInfo {
     pub id: u64,
-    pub from: EndpointId,
+    pub from: PalId,
+    remote_endpoint: EndpointId,
     pub offer: Offer,
     pub dest: PathBuf,
     /// Bytes we have so far (includes data from earlier attempts).
@@ -241,15 +245,39 @@ pub struct DownloadInfo {
     pub rtt: Option<Duration>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedDownloadInfo {
+    pub id: String,
+    pub offer_id: String,
+    pub from: PalId,
+    pub name: String,
+    pub size: u64,
+    pub destination: PathBuf,
+    pub ticket: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedOfferInfo {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub path: PathBuf,
+    pub available: bool,
+    pub recipients: Vec<PalId>,
+}
+
 // ---------------------------------------------------------------------------
 // The service
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
 pub struct TransferService {
     endpoint: Endpoint,
+    local_pal_id: PalId,
     pals: Arc<RwLock<Pals>>,
     address_cache: Arc<RwLock<PeerAddressCache>>,
+    message_store: Arc<MessageStore>,
     monitor: Monitor,
     task_supervisor: Arc<TaskSupervisor>,
     shutdown: watch::Sender<bool>,
@@ -329,14 +357,123 @@ async fn read_download_manifest(path: &Path) -> Result<Vec<PersistedDownload>> {
                 .with_context(|| format!("cannot read download manifest {}", path.display()));
         }
     };
-    let manifest: DownloadManifest =
-        serde_json::from_slice(&bytes).context("download manifest is invalid")?;
-    ensure!(
-        manifest.version == DOWNLOAD_MANIFEST_VERSION,
-        "unsupported download manifest version {}",
-        manifest.version
-    );
-    Ok(manifest.downloads)
+    let value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            let reason = format!("download manifest is invalid: {error}");
+            return Err(discard_download_manifest(path, reason).await);
+        }
+    };
+    let version = value.get("version").and_then(serde_json::Value::as_u64);
+    if version != Some(u64::from(DOWNLOAD_MANIFEST_VERSION)) {
+        let reason = format!(
+            "unsupported or missing download manifest version {}",
+            version.map_or_else(|| "unknown".to_owned(), |version| version.to_string())
+        );
+        return Err(discard_download_manifest(path, reason).await);
+    }
+    let Some(entries) = value.get("downloads").and_then(serde_json::Value::as_array) else {
+        return Err(discard_download_manifest(
+            path,
+            "download manifest has no downloads list".to_owned(),
+        )
+        .await);
+    };
+
+    let mut downloads = Vec::with_capacity(entries.len());
+    let mut invalid_count = 0;
+    let mut first_invalid = None;
+    for entry in entries {
+        match serde_json::from_value(entry.clone()) {
+            Ok(download) => downloads.push(download),
+            Err(error) => {
+                invalid_count += 1;
+                first_invalid.get_or_insert(error);
+            }
+        }
+    }
+    if invalid_count > 0 {
+        let first_invalid = first_invalid.expect("invalid count is nonzero");
+        write_download_manifest(path, &downloads)
+            .await
+            .with_context(|| {
+                format!(
+                    "could not remove {invalid_count} invalid persisted download ticket(s): {first_invalid}"
+                )
+            })?;
+        bail!(
+            "download manifest contained {invalid_count} invalid persisted download ticket(s); removed them from storage (first error: {first_invalid})"
+        );
+    }
+    Ok(downloads)
+}
+
+async fn discard_download_manifest(path: &Path, reason: String) -> anyhow::Error {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => anyhow!("{reason}; removed the invalid manifest from storage"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow!("{reason}; the invalid manifest was already absent from storage")
+        }
+        Err(error) => anyhow!("{reason}; could not remove the invalid manifest: {error}"),
+    }
+}
+
+pub async fn saved_downloads(store_dir: &Path) -> Result<Vec<SavedDownloadInfo>> {
+    let downloads = read_download_manifest(&store_dir.join(DOWNLOAD_MANIFEST_FILE_NAME)).await?;
+    Ok(downloads
+        .into_iter()
+        .map(|download| SavedDownloadInfo {
+            id: format!(
+                "{}-{}",
+                download.ticket.from,
+                short_id(&download.ticket.offer.id)
+            ),
+            offer_id: hex::encode(download.ticket.offer.id),
+            from: download.ticket.from,
+            name: download.ticket.offer.name.clone(),
+            size: download.ticket.offer.size,
+            destination: download.dest,
+            ticket: download.ticket.encode(),
+        })
+        .collect())
+}
+
+pub(crate) async fn saved_offers(
+    store_dir: &Path,
+    message_store: &MessageStore,
+) -> Result<Vec<SavedOfferInfo>> {
+    let offers = read_offer_manifest(&store_dir.join(OFFER_MANIFEST_FILE_NAME)).await?;
+    let mut recipients = HashMap::<OfferId, Vec<PalId>>::new();
+    for grant in message_store.file_grants().await? {
+        recipients
+            .entry(grant.grant_id)
+            .or_default()
+            .push(grant.pal_id);
+    }
+    let mut saved = Vec::with_capacity(offers.len());
+    for offer in offers {
+        let Some(recipients) = recipients.remove(&offer.offer.id) else {
+            continue;
+        };
+        let available = match tokio::fs::metadata(&offer.path).await {
+            Ok(metadata) => metadata.is_file() && metadata.len() == offer.offer.size,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot inspect shared file {}", offer.path.display())
+                });
+            }
+        };
+        saved.push(SavedOfferInfo {
+            id: short_id(&offer.offer.id),
+            name: offer.offer.name.clone(),
+            size: offer.offer.size,
+            path: offer.path,
+            available,
+            recipients,
+        });
+    }
+    Ok(saved)
 }
 
 async fn write_download_manifest(path: &Path, downloads: &[PersistedDownload]) -> Result<()> {
@@ -414,62 +551,18 @@ async fn restore_offer(store: &FsStore, persisted: &PersistedOffer) -> Result<Ou
 }
 
 impl TransferService {
-    /// Opens (or creates) the blob store in `store_dir` and prepares the protocol handler.
-    pub async fn start(
-        endpoint: Endpoint,
-        pals: Arc<RwLock<Pals>>,
-        address_cache: Arc<RwLock<PeerAddressCache>>,
-        monitor: Monitor,
-        store_dir: &Path,
-    ) -> Result<Arc<Self>> {
-        Self::start_with_download_dir(
-            endpoint,
-            pals,
-            address_cache,
-            monitor,
-            store_dir,
-            None,
-            true,
-            true,
-        )
-        .await
-    }
-
-    pub async fn start_with_download_dir(
-        endpoint: Endpoint,
-        pals: Arc<RwLock<Pals>>,
-        address_cache: Arc<RwLock<PeerAddressCache>>,
-        monitor: Monitor,
-        store_dir: &Path,
-        configured_download_dir: Option<&Path>,
-        auto_reinstate_offers: bool,
-        auto_resume_downloads: bool,
-    ) -> Result<Arc<Self>> {
-        Self::start_with_download_dir_and_supervisor(TransferStartOptions {
-            endpoint,
-            pals,
-            address_cache,
-            monitor,
-            store_dir,
-            configured_download_dir,
-            auto_reinstate_offers,
-            auto_resume_downloads,
-            task_supervisor: Arc::new(TaskSupervisor::new()),
-        })
-        .await
-    }
-
     pub(crate) async fn start_with_download_dir_and_supervisor(
         options: TransferStartOptions<'_>,
     ) -> Result<Arc<Self>> {
         let TransferStartOptions {
             endpoint,
+            local_pal_id,
             pals,
             address_cache,
+            message_store,
             monitor,
             store_dir,
             configured_download_dir,
-            auto_reinstate_offers,
             auto_resume_downloads,
             task_supervisor,
         } = options;
@@ -487,11 +580,14 @@ impl TransferService {
             .context("cannot open the blob store")?;
 
         let offer_manifest_path = store_dir.join(OFFER_MANIFEST_FILE_NAME);
-        let persisted_offers = if auto_reinstate_offers {
-            read_offer_manifest(&offer_manifest_path).await?
-        } else {
-            Vec::new()
-        };
+        let persisted_offers = read_offer_manifest(&offer_manifest_path).await?;
+        let mut grant_recipients: HashMap<OfferId, HashSet<PalId>> = HashMap::new();
+        for grant in message_store.file_grants().await? {
+            grant_recipients
+                .entry(grant.grant_id)
+                .or_default()
+                .insert(grant.pal_id);
+        }
         let download_manifest_path = store_dir.join(DOWNLOAD_MANIFEST_FILE_NAME);
         let pending_downloads = read_download_manifest(&download_manifest_path)
             .await?
@@ -512,36 +608,47 @@ impl TransferService {
             .with_context(|| format!("cannot create {}", partial_root.display()))?;
 
         let offers = OfferRegistry::new();
-        if auto_reinstate_offers && !persisted_offers.is_empty() {
-            let mut restored = Vec::new();
-            for persisted in persisted_offers {
-                let id = hex::encode(persisted.offer.id);
-                match restore_offer(&store, &persisted).await {
-                    Ok(outgoing) => {
-                        if let Err(existing) = offers.insert_if_unique_hash(outgoing.clone()) {
-                            store.tags().delete(&outgoing.tag).await?;
-                            monitor.log(format!(
-                                "skipped restored offer={} because its content duplicates offer={}",
-                                id,
-                                hex::encode(existing)
-                            ));
-                        } else {
-                            restored.push(persisted);
-                            monitor.log(format!("restored file offer={id}"));
-                        }
+        let mut granted_offers = Vec::new();
+        for persisted in persisted_offers {
+            let recipients = grant_recipients.remove(&persisted.offer.id);
+            let Some(recipients) = recipients.filter(|recipients| !recipients.is_empty()) else {
+                store.tags().delete(&offer_tag(&persisted.offer.id)).await?;
+                continue;
+            };
+            let id = hex::encode(persisted.offer.id);
+            match restore_offer(&store, &persisted).await {
+                Ok(mut outgoing) => {
+                    for recipient in recipients {
+                        outgoing.add_recipient(recipient);
                     }
-                    Err(error) => {
-                        store.tags().delete(&offer_tag(&persisted.offer.id)).await?;
+                    if let Err(existing) = offers.insert_if_unique_hash(outgoing.clone()) {
+                        store.tags().delete(&outgoing.tag).await?;
+                        message_store.remove_file_grant(persisted.offer.id).await?;
                         monitor.log(format!(
-                            "could not restore file offer={} path={} error={error:#}",
+                            "skipped restored offer={} because its content duplicates offer={}",
                             id,
-                            persisted.path.display()
+                            hex::encode(existing)
                         ));
+                    } else {
+                        granted_offers.push(persisted);
+                        monitor.log(format!("restored file offer={id}"));
                     }
                 }
+                Err(error) => {
+                    store.tags().delete(&offer_tag(&persisted.offer.id)).await?;
+                    granted_offers.push(persisted.clone());
+                    monitor.log(format!(
+                        "could not restore file offer={} path={} error={error:#}",
+                        id,
+                        persisted.path.display()
+                    ));
+                }
             }
-            write_offer_manifest(&offer_manifest_path, &restored).await?;
         }
+        for orphaned_offer_id in grant_recipients.keys().copied().collect::<Vec<_>>() {
+            message_store.remove_file_grant(orphaned_offer_id).await?;
+        }
+        write_offer_manifest(&offer_manifest_path, &granted_offers).await?;
 
         let download_dir = match configured_download_dir {
             Some(path) => path.to_path_buf(),
@@ -556,6 +663,7 @@ impl TransferService {
             Some(offer_gate(
                 offers.clone(),
                 connections.clone(),
+                pals.clone(),
                 monitor.clone(),
                 task_supervisor.clone(),
             )),
@@ -569,8 +677,10 @@ impl TransferService {
 
         let service = Arc::new(Self {
             endpoint,
+            local_pal_id,
             pals,
             address_cache,
+            message_store,
             monitor,
             task_supervisor,
             shutdown,
@@ -619,7 +729,7 @@ impl TransferService {
     pub fn remove_peer(&self, remote: EndpointId) {
         for download in lock(&self.downloads)
             .values_mut()
-            .filter(|download| download.from == remote && download.state.is_active())
+            .filter(|download| download.remote_endpoint == remote && download.state.is_active())
         {
             download.state =
                 DownloadState::Failed("the sender is no longer an authorized Pal".to_owned());
@@ -634,8 +744,8 @@ impl TransferService {
     // Sender side
     // -----------------------------------------------------------------------
 
-    /// Offers a file to the Pals. Hashing a big file takes a while.
-    pub async fn share(&self, path: &Path) -> Result<OfferTicket> {
+    /// Grants one Pal access to a file, reusing an existing offer for identical content.
+    pub async fn share_to(&self, path: &Path, recipient: PalId) -> Result<OfferTicket> {
         let path = std::path::absolute(path)
             .with_context(|| format!("invalid path {}", path.display()))?;
         let meta = tokio::fs::metadata(&path)
@@ -652,13 +762,25 @@ impl TransferService {
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| anyhow!("{} has no file name", path.display()))?;
 
-        // Cheap early check, before spending time hashing: this exact path is already shared.
-        if let Some(existing) = self.offers.find_by_path(&path) {
-            bail!(
-                "{} is already shared (offer {}); `unshare` it first",
-                path.display(),
-                short_id(&existing)
+        if let Some(existing_id) = self.offers.find_by_path(&path) {
+            let _offer_state = self.offer_state_lock.lock().await;
+            let existing = self
+                .offers
+                .find_by_id(&existing_id)
+                .ok_or_else(|| anyhow!("file offer disappeared while sharing"))?;
+            ensure!(
+                existing.file_unchanged(),
+                "{} changed after it was shared; revoke the old grant before sharing it again",
+                path.display()
             );
+            self.message_store
+                .add_file_grant(existing.offer.id, recipient)
+                .await?;
+            self.offers.add_recipient(&existing.offer.id, recipient)?;
+            return Ok(OfferTicket {
+                from: self.local_pal_id,
+                offer: existing.offer,
+            });
         }
 
         // Hash the file. The store keeps a reference to it instead of copying it.
@@ -698,54 +820,156 @@ impl TransferService {
         let _offer_state = self.offer_state_lock.lock().await;
         if let Some(existing) = self.offers.find_by_path(&path) {
             self.store.tags().delete(&tag).await?;
-            bail!(
-                "{} is already shared (offer {}); `unshare` it first",
-                path.display(),
-                short_id(&existing)
+            let existing = self
+                .offers
+                .find_by_id(&existing)
+                .ok_or_else(|| anyhow!("file offer disappeared while sharing"))?;
+            ensure!(
+                existing.file_unchanged(),
+                "{} changed after it was shared; revoke the old grant before sharing it again",
+                path.display()
             );
+            self.message_store
+                .add_file_grant(existing.offer.id, recipient)
+                .await?;
+            self.offers.add_recipient(&existing.offer.id, recipient)?;
+            return Ok(OfferTicket {
+                from: self.local_pal_id,
+                offer: existing.offer,
+            });
         }
 
-        // The same content must not be offered twice, even from a different path or under
-        // a different name. Checking and inserting under one lock keeps this airtight.
-        let outgoing = OutgoingOffer::new(
+        if let Some(existing) = self.offers.find_by_hash(&offer.hash) {
+            self.store.tags().delete(&tag).await?;
+            ensure!(
+                existing.file_unchanged(),
+                "{} changed after it was shared; revoke the old grant before sharing it again",
+                existing.path.display()
+            );
+            self.message_store
+                .add_file_grant(existing.offer.id, recipient)
+                .await?;
+            self.offers.add_recipient(&existing.offer.id, recipient)?;
+            return Ok(OfferTicket {
+                from: self.local_pal_id,
+                offer: existing.offer,
+            });
+        }
+
+        let mut outgoing = OutgoingOffer::new(
             offer.clone(),
             path.clone(),
             tag.clone(),
             hashed_meta.len(),
             hashed_meta.modified().ok(),
         );
+        outgoing.add_recipient(recipient);
+        self.message_store
+            .add_file_grant(offer.id, recipient)
+            .await?;
         if let Err(existing) = self.offers.insert_if_unique_hash(outgoing) {
-            // The tag we just made is redundant; the existing offer keeps the data alive.
+            self.message_store.remove_file_grant(offer.id).await?;
             self.store.tags().delete(&tag).await?;
-            bail!(
-                "this file is already shared (offer {}); `unshare` it first",
-                short_id(&existing)
+            let existing = self
+                .offers
+                .find_by_id(&existing)
+                .ok_or_else(|| anyhow!("file offer disappeared while sharing"))?;
+            ensure!(
+                existing.file_unchanged(),
+                "{} changed after it was shared; revoke the old grant before sharing it again",
+                existing.path.display()
             );
+            self.message_store
+                .add_file_grant(existing.offer.id, recipient)
+                .await?;
+            self.offers.add_recipient(&existing.offer.id, recipient)?;
+            return Ok(OfferTicket {
+                from: self.local_pal_id,
+                offer: existing.offer,
+            });
         }
         if let Err(error) = self.persist_offers().await {
-            let removed = self
+            let registry_cleanup = self
                 .offers
-                .remove_by_prefix(&hex::encode(id))
-                .context("could not roll back an offer after persistence failed")?;
-            self.store
-                .tags()
-                .delete(&removed.tag)
-                .await
-                .context("could not release a file after offer persistence failed")?;
-            return Err(error).context("could not persist file offer");
+                .remove_by_prefix(&hex::encode(offer.id))
+                .map(|_| ());
+            let grant_cleanup = self.message_store.remove_file_grant(offer.id).await;
+            let tag_cleanup = self.store.tags().delete(&tag).await;
+            let cleanup_errors = [
+                registry_cleanup.err().map(|error| error.to_string()),
+                grant_cleanup.err().map(|error| format!("{error:#}")),
+                tag_cleanup.err().map(|error| format!("{error:#}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            if cleanup_errors.is_empty() {
+                return Err(error).context("could not persist file offer");
+            }
+            return Err(anyhow!(
+                "could not persist file offer ({error:#}); rollback also failed: {}",
+                cleanup_errors.join("; ")
+            ));
         }
 
         self.monitor.log(format!(
             "transfer shared offer={} hash={} size={} path={}",
-            hex::encode(id),
+            hex::encode(offer.id),
             offer.hash,
             offer.size,
-            path.display()
+            path.display(),
         ));
         Ok(OfferTicket {
-            from: self.endpoint.id(),
+            from: self.local_pal_id,
             offer,
         })
+    }
+
+    pub async fn share_bytes_to(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        recipient: PalId,
+    ) -> Result<OfferTicket> {
+        ensure!(!bytes.is_empty(), "media file cannot be empty");
+        ensure!(
+            bytes.len() <= MAX_PASTED_MEDIA_BYTES,
+            "pasted media exceeds the {} MiB limit",
+            MAX_PASTED_MEDIA_BYTES / (1024 * 1024)
+        );
+        let hash = Hash::new(bytes);
+        if let Some(existing) = self.offers.find_by_hash(&hash) {
+            return self.share_to(&existing.path, recipient).await;
+        }
+
+        let store_dir = self
+            .offer_manifest_path
+            .parent()
+            .ok_or_else(|| anyhow!("offer manifest path has no parent"))?;
+        let directory = store_dir
+            .join("outgoing-media")
+            .join(hex::encode(hash.as_bytes()));
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .with_context(|| format!("cannot create media cache {}", directory.display()))?;
+        let path = directory.join(sanitize_file_name(name));
+        match tokio::fs::read(&path).await {
+            Ok(existing) if Hash::new(&existing) == hash => {}
+            Ok(_) => bail!(
+                "saved media path {} contains unexpected content",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tokio::fs::write(&path, bytes)
+                    .await
+                    .with_context(|| format!("cannot save pasted media to {}", path.display()))?;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot inspect media cache {}", path.display()));
+            }
+        }
+        self.share_to(&path, recipient).await
     }
 
     /// Our active offers, oldest first is not guaranteed.
@@ -796,16 +1020,29 @@ impl TransferService {
     }
 
     async fn resume_saved_downloads(self: &Arc<Self>, remote: Option<EndpointId>) {
+        let pals = self.pals.read().await;
         let saved = self
             .pending_downloads
             .lock()
             .await
             .values()
-            .filter(|download| remote.is_none_or(|remote| download.ticket.from == remote))
+            .filter(|download| {
+                remote.is_none_or(|remote| {
+                    pals.get_by_id(&download.ticket.from)
+                        .is_some_and(|pal| pal.endpoint_id == remote)
+                })
+            })
             .cloned()
             .collect::<Vec<_>>();
+        drop(pals);
         for download in saved {
-            if !self.pals.read().await.contains(&download.ticket.from) {
+            if self
+                .pals
+                .read()
+                .await
+                .get_by_id(&download.ticket.from)
+                .is_none()
+            {
                 continue;
             }
             match self
@@ -828,25 +1065,24 @@ impl TransferService {
         self.resume_saved_downloads(Some(remote)).await;
     }
 
-    /// Stops sharing an offer. `id_prefix` is the start of its hex id (as printed by `offers`).
-    /// New requests are refused right away. A transfer that is already running is not
-    /// interrupted yet; that comes with the chat integration.
+    /// Revokes an offer. New blob requests are refused immediately; active transfers may finish.
     pub async fn unshare(&self, id_prefix: &str) -> Result<OutgoingOffer> {
         let _offer_state = self.offer_state_lock.lock().await;
         let removed = self.offers.remove_by_prefix(id_prefix)?;
-        if let Err(error) = self.persist_offers().await {
+        if let Err(error) = self.message_store.remove_file_grant(removed.offer.id).await {
             if let Err(existing) = self.offers.insert_if_unique_hash(removed.clone()) {
                 return Err(anyhow!(
-                    "could not save offer revocation ({error:#}) or restore offer {}; duplicate offer {} exists",
+                    "could not persist grant revocation ({error:#}) or restore offer {}; duplicate offer {} exists",
                     short_id(&removed.offer.id),
                     short_id(&existing)
                 ));
             }
-            return Err(error).context("could not persist offer revocation");
+            return Err(error).context("could not persist grant revocation");
         }
-        // Releasing the tag lets the store reclaim the data (it only ever references your
-        // original file; it never deletes it).
-        self.store.tags().delete(&removed.tag).await?;
+        let manifest_result = self.persist_offers().await;
+        let tag_result = self.store.tags().delete(&removed.tag).await;
+        manifest_result.context("grant was revoked, but offer metadata could not be persisted")?;
+        tag_result.context("grant was revoked, but its blob tag could not be removed")?;
         self.monitor.log(format!(
             "transfer unshared offer={}",
             hex::encode(removed.offer.id)
@@ -863,12 +1099,16 @@ impl TransferService {
     /// without it the file goes in the download folder.
     pub async fn get(self: &Arc<Self>, ticket: OfferTicket, dest: Option<&Path>) -> Result<u64> {
         let OfferTicket { from, offer } = ticket;
-        if from == self.endpoint.id() {
+        if from == self.local_pal_id {
             bail!("that is your own offer");
         }
-        if !self.pals.read().await.contains(&from) {
-            bail!("the sender is not an authorized Pal (use `meet` first)");
-        }
+        let remote_endpoint = self
+            .pals
+            .read()
+            .await
+            .get_by_id(&from)
+            .map(|pal| pal.endpoint_id)
+            .ok_or_else(|| anyhow!("the sender is not an authorized Pal (use `meet` first)"))?;
         let dest = resolve_destination(dest, &offer.name, &self.download_dir)?;
         check_destination_allowed(&dest)?;
         // Find out NOW if the folder can't be written, not after downloading everything.
@@ -899,6 +1139,7 @@ impl TransferService {
                 DownloadInfo {
                     id,
                     from,
+                    remote_endpoint,
                     offer: offer.clone(),
                     dest: dest.clone(),
                     done: 0,
@@ -935,6 +1176,11 @@ impl TransferService {
         Ok(id)
     }
 
+    pub async fn get_ticket(self: &Arc<Self>, ticket: &str, dest: Option<&Path>) -> Result<u64> {
+        let ticket = OfferTicket::decode(ticket)?;
+        self.get(ticket, dest).await
+    }
+
     /// A snapshot of all downloads, for the `transfers` command.
     pub fn downloads(&self) -> Vec<DownloadInfo> {
         lock(&self.downloads).values().cloned().collect()
@@ -962,7 +1208,7 @@ impl TransferService {
                     break Err(error.context("the sender rejected this Pal's authorization"));
                 }
                 Err(DownloadFailure::Retryable(error)) => {
-                    if !self.pals.read().await.contains(&info.from) {
+                    if !self.pals.read().await.contains(&info.remote_endpoint) {
                         break Err(error.context("the sender is no longer an authorized Pal"));
                     }
                     self.monitor
@@ -1112,7 +1358,7 @@ impl TransferService {
 
         if !local.is_complete() {
             let connection = self
-                .dial(info.from)
+                .dial(info.remote_endpoint)
                 .await
                 .map_err(DownloadFailure::Retryable)?;
             let _registration = self.track_outgoing_connection(&connection);
@@ -1470,13 +1716,21 @@ impl Refusal {
 /// file whose connection must be watched for the rest of the transfer.
 async fn judge_request(
     offers: &OfferRegistry,
+    pals: &RwLock<Pals>,
     connection: Option<&Connection>,
     hash: Hash,
     is_blob: bool,
 ) -> Result<Option<(String, u64)>, Refusal> {
-    // Only plain single-file requests for the hash of an active offer are answered.
+    let pal_id = match connection {
+        Some(connection) => pals
+            .read()
+            .await
+            .get(&connection.remote_id())
+            .map(|pal| pal.pal_id),
+        None => None,
+    };
     let offer = if is_blob {
-        offers.find_by_hash(&hash)
+        pal_id.and_then(|pal_id| offers.find_authorized_by_hash(&hash, pal_id))
     } else {
         None
     };
@@ -1545,6 +1799,7 @@ fn close_connections(connections: &Connections, remote: Option<EndpointId>) {
 fn offer_gate(
     offers: OfferRegistry,
     connections: Connections,
+    pals: Arc<RwLock<Pals>>,
     monitor: Monitor,
     task_supervisor: Arc<TaskSupervisor>,
 ) -> EventSender {
@@ -1572,8 +1827,12 @@ fn offer_gate(
             let ProviderMessage::GetRequestReceived(request) = message else {
                 continue;
             };
-            let (offers, connections, monitor) =
-                (offers.clone(), connections.clone(), monitor.clone());
+            let (offers, connections, pals, monitor) = (
+                offers.clone(),
+                connections.clone(),
+                pals.clone(),
+                monitor.clone(),
+            );
             let request_monitor = monitor.clone();
             let mut request_shutdown = gate_supervisor.subscribe();
             let request_supervisor = gate_supervisor.clone();
@@ -1585,7 +1844,7 @@ fn offer_gate(
                 let is_blob = request.request.ranges.is_blob();
                 let result = tokio::select! {
                     _ = request_shutdown.changed() => return,
-                    result = judge_request(&offers, connection.as_ref(), hash, is_blob) => result,
+                    result = judge_request(&offers, &pals, connection.as_ref(), hash, is_blob) => result,
                 };
                 match result {
                     Ok(watch) => {
@@ -1924,7 +2183,7 @@ fn unique_path(path: PathBuf) -> PathBuf {
 
 /// Turns a name received from the network into a safe single file name: no folders,
 /// no characters Windows rejects, no reserved device names (CON, NUL, ...).
-pub fn sanitize_file_name(name: &str) -> String {
+pub(crate) fn sanitize_file_name(name: &str) -> String {
     // Keep only the last path component, whichever separator the sender's system uses.
     let last = name
         .rsplit(|c| c == '/' || c == '\\')
@@ -2013,7 +2272,7 @@ mod tests {
 
     #[test]
     fn ticket_round_trips_and_rejects_garbage() {
-        let from = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+        let from = PalId::new();
         let ticket = OfferTicket {
             from,
             offer: Offer {
@@ -2023,7 +2282,10 @@ mod tests {
                 name: "hello.txt".to_owned(),
             },
         };
-        let decoded = OfferTicket::decode(&ticket.encode()).unwrap();
+        let encoded = ticket.encode();
+        assert!(encoded.starts_with("offer2"));
+        assert!(OfferTicket::decode(&encoded.replacen("offer2", "offer1", 1)).is_err());
+        let decoded = OfferTicket::decode(&encoded).unwrap();
         assert_eq!(decoded.from, from);
         assert_eq!(decoded.offer.id, [9u8; 16]);
         assert_eq!(decoded.offer.hash, Hash::new(b"hello"));
@@ -2031,9 +2293,183 @@ mod tests {
         assert_eq!(decoded.offer.name, "hello.txt");
 
         assert!(OfferTicket::decode("nonsense").is_err());
-        assert!(OfferTicket::decode("offer1zz").is_err());
-        assert!(OfferTicket::decode("offer1abcd").is_err());
+        assert!(OfferTicket::decode("offer2zz").is_err());
+        assert!(OfferTicket::decode("offer2abcd").is_err());
         assert!(OfferTicket::decode(&"x".repeat(4097)).is_err());
+    }
+
+    #[tokio::test]
+    async fn file_gate_hides_ungranted_and_missing_files_the_same_way() {
+        let recipient = PalId::new();
+        let hash = Hash::new(b"private file");
+        let mut outgoing = OutgoingOffer::new(
+            Offer {
+                id: [5; 16],
+                hash,
+                size: 12,
+                name: "private.txt".to_owned(),
+            },
+            PathBuf::from("private.txt"),
+            "offer/test".to_owned(),
+            12,
+            None,
+        );
+        outgoing.add_recipient(recipient);
+        let offers = OfferRegistry::new();
+        offers.insert_if_unique_hash(outgoing).unwrap();
+        assert!(
+            offers
+                .find_authorized_by_hash(&hash, PalId::new())
+                .is_none()
+        );
+        assert!(offers.find_authorized_by_hash(&hash, recipient).is_some());
+
+        let root = std::env::temp_dir().join(format!(
+            "pal2pal-file-gate-test-{}",
+            hex::encode(new_offer_id())
+        ));
+        let pals = RwLock::new(Pals::open(&root).unwrap());
+        let ungranted = judge_request(&offers, &pals, None, hash, true)
+            .await
+            .unwrap_err();
+        let missing = judge_request(&offers, &pals, None, Hash::new(b"missing file"), true)
+            .await
+            .unwrap_err();
+        assert_eq!(ungranted.reason, missing.reason);
+        assert_eq!(ungranted.reason, "this file is not being shared (any more)");
+    }
+
+    #[tokio::test]
+    async fn sharing_deduplicates_content_and_revoke_removes_persisted_grants() {
+        let root = std::env::temp_dir().join(format!(
+            "pal2pal-file-grants-test-{}",
+            hex::encode(new_offer_id())
+        ));
+        let store_dir = root.join("blobs");
+        let download_dir = root.join("downloads");
+        let first_path = root.join("first.txt");
+        let second_path = root.join("second.txt");
+        tokio::fs::create_dir_all(&store_dir).await.unwrap();
+        tokio::fs::write(&first_path, b"shared bytes")
+            .await
+            .unwrap();
+        tokio::fs::write(&second_path, b"shared bytes")
+            .await
+            .unwrap();
+
+        let pals = Arc::new(RwLock::new(Pals::open(root.join("pals.json")).unwrap()));
+        let address_cache = Arc::new(RwLock::new(
+            PeerAddressCache::open(root.join("addresses.json")).unwrap(),
+        ));
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
+            .secret_key(iroh::SecretKey::generate())
+            .bind()
+            .await
+            .unwrap();
+        let storage_key = crate::crypto::derive_storage_key(&iroh::SecretKey::generate()).unwrap();
+        let message_store = MessageStore::open(root.join("messages"), storage_key.clone())
+            .await
+            .unwrap();
+        let task_supervisor = Arc::new(TaskSupervisor::new());
+        let service =
+            TransferService::start_with_download_dir_and_supervisor(TransferStartOptions {
+                endpoint: endpoint.clone(),
+                local_pal_id: PalId::new(),
+                pals,
+                address_cache,
+                message_store: message_store.clone(),
+                monitor: Monitor::default(),
+                store_dir: &store_dir,
+                configured_download_dir: Some(&download_dir),
+                auto_resume_downloads: false,
+                task_supervisor: task_supervisor.clone(),
+            })
+            .await
+            .unwrap();
+
+        let first_pal = PalId::new();
+        let second_pal = PalId::new();
+        let first = service.share_to(&first_path, first_pal).await.unwrap();
+        let second = service.share_to(&second_path, second_pal).await.unwrap();
+        assert_eq!(first.offer.id, second.offer.id);
+        assert_eq!(
+            service.offers().into_iter().next().unwrap().recipients,
+            HashSet::from([first_pal, second_pal])
+        );
+        assert_eq!(message_store.file_grants().await.unwrap().len(), 2);
+        assert_eq!(
+            saved_offers(&store_dir, &message_store)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        service.shutdown();
+        task_supervisor.cancel();
+        task_supervisor
+            .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        endpoint.close().await;
+        drop(service);
+        message_store.close().await.unwrap();
+        drop(message_store);
+
+        let message_store = MessageStore::open(root.join("messages"), storage_key)
+            .await
+            .unwrap();
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
+            .secret_key(iroh::SecretKey::generate())
+            .bind()
+            .await
+            .unwrap();
+        let task_supervisor = Arc::new(TaskSupervisor::new());
+        let service =
+            TransferService::start_with_download_dir_and_supervisor(TransferStartOptions {
+                endpoint: endpoint.clone(),
+                local_pal_id: PalId::new(),
+                pals: Arc::new(RwLock::new(Pals::open(root.join("pals.json")).unwrap())),
+                address_cache: Arc::new(RwLock::new(
+                    PeerAddressCache::open(root.join("addresses.json")).unwrap(),
+                )),
+                message_store: message_store.clone(),
+                monitor: Monitor::default(),
+                store_dir: &store_dir,
+                configured_download_dir: Some(&download_dir),
+                auto_resume_downloads: false,
+                task_supervisor: task_supervisor.clone(),
+            })
+            .await
+            .unwrap();
+        let restored = service.offers();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored[0].recipients,
+            HashSet::from([first_pal, second_pal])
+        );
+        assert!(
+            service
+                .offers
+                .find_authorized_by_hash(&first.offer.hash, first_pal)
+                .is_some()
+        );
+
+        service.unshare(&short_id(&first.offer.id)).await.unwrap();
+        assert!(service.offers().is_empty());
+        assert!(message_store.file_grants().await.unwrap().is_empty());
+
+        service.shutdown();
+        task_supervisor.cancel();
+        task_supervisor
+            .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        endpoint.close().await;
+        drop(service);
+        message_store.close().await.unwrap();
+        drop(message_store);
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test]
@@ -2077,7 +2513,7 @@ mod tests {
         ));
         let path = root.join(DOWNLOAD_MANIFEST_FILE_NAME);
         let ticket = OfferTicket {
-            from: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
+            from: PalId::new(),
             offer: Offer {
                 id: [8; 16],
                 hash: Hash::new(b"unfinished download"),
@@ -2106,6 +2542,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_persisted_download_tickets_are_removed_and_reported_once() {
+        let root = std::env::temp_dir().join(format!(
+            "pal2pal-invalid-download-manifest-test-{}",
+            hex::encode(new_offer_id())
+        ));
+        let path = root.join(DOWNLOAD_MANIFEST_FILE_NAME);
+        let good = PersistedDownload {
+            ticket: OfferTicket {
+                from: PalId::new(),
+                offer: Offer {
+                    id: [8; 16],
+                    hash: Hash::new(b"valid ticket"),
+                    size: 12,
+                    name: "valid.txt".to_owned(),
+                },
+            },
+            dest: root.join("valid.txt"),
+        };
+        let contents = serde_json::json!({
+            "version": DOWNLOAD_MANIFEST_VERSION,
+            "downloads": [
+                serde_json::to_value(&good).unwrap(),
+                { "ticket": "malformed", "dest": "broken.txt" }
+            ]
+        });
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::write(&path, serde_json::to_vec(&contents).unwrap())
+            .await
+            .unwrap();
+
+        let error = read_download_manifest(&path).await.unwrap_err();
+        assert!(format!("{error:#}").contains("removed them from storage"));
+        let recovered = read_download_manifest(&path).await.unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].ticket.offer.id, good.ticket.offer.id);
+
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_download_manifest_is_deleted_and_reported() {
+        let root = std::env::temp_dir().join(format!(
+            "pal2pal-corrupt-download-manifest-test-{}",
+            hex::encode(new_offer_id())
+        ));
+        let path = root.join(DOWNLOAD_MANIFEST_FILE_NAME);
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::write(&path, b"{").await.unwrap();
+
+        let error = read_download_manifest(&path).await.unwrap_err();
+        assert!(format!("{error:#}").contains("removed the invalid manifest"));
+        assert!(tokio::fs::metadata(&path).await.is_err());
+        assert!(read_download_manifest(&path).await.unwrap().is_empty());
+
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn startup_resumes_saved_downloads_for_authorized_pals() {
         let root = std::env::temp_dir().join(format!(
             "pal2pal-download-resume-test-{}",
@@ -2116,8 +2610,11 @@ mod tests {
         tokio::fs::create_dir_all(&store_dir).await.unwrap();
 
         let remote = iroh::SecretKey::generate().public();
+        let remote_pal_id = PalId::new();
+        let local_pal_id = PalId::new();
         let mut stored_pals = Pals::open(root.join("pals.json")).unwrap();
         let sender = crate::pals::Pal {
+            pal_id: remote_pal_id,
             endpoint_id: remote,
             profile: crate::pals::PalProfile {
                 display_name: "Sender".to_owned(),
@@ -2135,9 +2632,13 @@ mod tests {
             .bind()
             .await
             .unwrap();
+        let storage_key = crate::crypto::derive_storage_key(&iroh::SecretKey::generate()).unwrap();
+        let message_store = MessageStore::open(root.join("messages"), storage_key)
+            .await
+            .unwrap();
         let saved = PersistedDownload {
             ticket: OfferTicket {
-                from: remote,
+                from: remote_pal_id,
                 offer: Offer {
                     id: [9; 16],
                     hash: Hash::new(b"resume on startup"),
@@ -2154,18 +2655,21 @@ mod tests {
         .await
         .unwrap();
 
-        let service = TransferService::start_with_download_dir(
-            endpoint.clone(),
-            pals.clone(),
-            address_cache,
-            Monitor::default(),
-            &store_dir,
-            Some(&download_dir),
-            false,
-            true,
-        )
-        .await
-        .unwrap();
+        let service =
+            TransferService::start_with_download_dir_and_supervisor(TransferStartOptions {
+                endpoint: endpoint.clone(),
+                local_pal_id,
+                pals: pals.clone(),
+                address_cache,
+                message_store,
+                monitor: Monitor::default(),
+                store_dir: &store_dir,
+                configured_download_dir: Some(&download_dir),
+                auto_resume_downloads: true,
+                task_supervisor: Arc::new(TaskSupervisor::new()),
+            })
+            .await
+            .unwrap();
 
         assert_eq!(service.downloads().len(), 1);
         pals.write().await.remove(&remote).unwrap();
@@ -2180,6 +2684,8 @@ mod tests {
         service.shutdown();
         tokio::time::sleep(Duration::from_millis(50)).await;
         endpoint.close().await;
+        service.message_store.close().await.unwrap();
+        drop(service);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 

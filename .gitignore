@@ -87,6 +87,7 @@ __pycache__/
 
 ## Node
 node_modules
+/crates/tauri/web/dist/
 /src/doc/rustc-dev-guide/mermaid.min.js
 
 ## Rustdoc GUI tests
