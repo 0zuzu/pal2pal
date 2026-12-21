@@ -20,8 +20,7 @@ export type PalSummary = {
 
 export type Config = {
   network: {
-    preferred_port_ipv4: number;
-    preferred_port_ipv6: number;
+    preferred_port: number;
   };
   files: {
     download_dir: string | null;
@@ -39,6 +38,11 @@ export type BootstrapSnapshot = {
 export type NetworkStatus = {
   status: "offline" | "starting" | "online";
   error: string | null;
+};
+
+export type NetworkStartResult = {
+  started: boolean;
+  usedAutomaticPortFallback: boolean;
 };
 
 export type ChatMessage = {

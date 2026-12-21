@@ -241,6 +241,14 @@ impl ChatService {
         self.store.incoming_attachment(remote, message_id).await
     }
 
+    pub(crate) async fn outgoing_attachment(
+        &self,
+        remote: EndpointId,
+        message_id: &str,
+    ) -> Result<Option<ChatAttachment>> {
+        self.store.outgoing_attachment(remote, message_id).await
+    }
+
     pub async fn retry_message(self: &Arc<Self>, remote: EndpointId, id: &str) -> Result<()> {
         self.validate_peer(remote).await?;
         let message = self

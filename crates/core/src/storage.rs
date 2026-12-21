@@ -378,22 +378,43 @@ impl MessageStore {
         peer: EndpointId,
         message_id: &str,
     ) -> Result<Option<ChatAttachment>> {
+        self.attachment_for_direction(peer, message_id, "incoming")
+            .await
+    }
+
+    pub(crate) async fn outgoing_attachment(
+        &self,
+        peer: EndpointId,
+        message_id: &str,
+    ) -> Result<Option<ChatAttachment>> {
+        self.attachment_for_direction(peer, message_id, "outgoing")
+            .await
+    }
+
+    async fn attachment_for_direction(
+        &self,
+        peer: EndpointId,
+        message_id: &str,
+        expected_direction: &'static str,
+    ) -> Result<Option<ChatAttachment>> {
         let peer = peer.to_string();
         let message_id = message_id.to_owned();
         self.db
             .call(
                 move |connection| -> rusqlite::Result<Option<ChatAttachment>> {
                     let stored = connection
-                    .query_row(
-                        "SELECT direction, attachment FROM messages WHERE peer = ?1 AND id = ?2",
-                        params![peer, message_id],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
-                    )
-                    .optional()?;
+                        .query_row(
+                            "SELECT direction, attachment FROM messages WHERE peer = ?1 AND id = ?2",
+                            params![peer, message_id],
+                            |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+                            },
+                        )
+                        .optional()?;
                     let Some((direction, attachment)) = stored else {
                         return Ok(None);
                     };
-                    if direction != "incoming" {
+                    if direction != expected_direction {
                         return Ok(None);
                     }
                     attachment
@@ -1880,6 +1901,17 @@ mod tests {
         assert_eq!(
             store.incoming_attachment(peer, &incoming.id).await.unwrap(),
             Some(attachment.clone())
+        );
+        assert_eq!(
+            store.outgoing_attachment(peer, &outgoing.id).await.unwrap(),
+            Some(attachment.clone())
+        );
+        assert!(
+            store
+                .outgoing_attachment(peer, &incoming.id)
+                .await
+                .unwrap()
+                .is_none()
         );
         assert!(
             store

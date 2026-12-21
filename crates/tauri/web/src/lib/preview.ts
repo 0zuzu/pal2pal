@@ -42,7 +42,7 @@ export const previewSnapshot: BootstrapSnapshot = {
     }
   ],
   config: {
-    network: { preferred_port_ipv4: 24680, preferred_port_ipv6: 24681 },
+    network: { preferred_port: 24680 },
     files: { download_dir: null, auto_resume_downloads: true }
   },
   autoStartNetwork: false

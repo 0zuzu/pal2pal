@@ -7,7 +7,6 @@
   import { appState, updateSnapshot } from "./lib/app-state.svelte";
   import {
     commands,
-    convertFileSrc,
     events,
     isBrowserPreview,
     offlinePreviewRequested,
@@ -33,13 +32,14 @@
   let chatList = $state<HTMLDivElement>();
   let mediaViewer = $state<{ message: ChatMessage; src: string; cached: boolean } | null>(null);
   let mediaShareTarget = $state("");
+  let mediaDownloadStarted = $state(false);
   const previewUrls = new Map<string, string>();
+  const fullMediaUrls = new Map<string, string>();
   let inviteTicket = $state("");
   let ticketLabel = $state("");
   let ticketUses = $state(1);
   let ticketTtl = $state(24);
-  let ipv4 = $state(24680);
-  let ipv6 = $state(24681);
+  let port = $state(24680);
   let settingsSearch = $state("");
   let advancedSettings = $state(false);
   type ThemePreference = "system" | "light" | "dark";
@@ -237,13 +237,17 @@
     ]);
     const viewer = mediaViewer;
     if (viewer && !viewer.cached && viewer.message.direction === "incoming") {
-      const path = await commands.getChatAttachmentCachePath(
+      const bytes = await commands.readIncomingChatMedia(
         viewer.message.palId,
         viewer.message.id
       );
-      if (path && mediaViewer?.message.id === viewer.message.id &&
+      if (bytes?.length && mediaViewer?.message.id === viewer.message.id &&
           mediaViewer.message.palId === viewer.message.palId) {
-        mediaViewer = { ...viewer, src: convertFileSrc(path), cached: true };
+        setFullMediaSource(viewer.message, bytes);
+        mediaDownloadStarted = false;
+      } else if (await commands.hasCachedChatAttachment(viewer.message.palId, viewer.message.id) &&
+          mediaViewer?.message.id === viewer.message.id) {
+        mediaViewer = { ...viewer, cached: true };
       }
     }
   }
@@ -380,8 +384,7 @@
       appState.meetingBadgeIds = previewRequests.map((request) => request.requestId);
     }
     void action(refreshTransfers);
-    ipv4 = snapshot.config.network.preferred_port_ipv4;
-    ipv6 = snapshot.config.network.preferred_port_ipv6;
+    port = snapshot.config.network.preferred_port;
     const status = isBrowserPreview ? null : await action(() => commands.getNetworkStatus());
     if (status) appState.network = status;
     if (appState.pals.length) {
@@ -402,10 +405,12 @@
     }
     void action(async () => {
       appState.network = { status: "starting", error: null };
-      if (await commands.startNetwork()) {
+      const result = await commands.startNetwork();
+      if (result.started) {
         appState.network = { status: "online", error: null };
-        await refreshMeetings();
       }
+      notifyPortFallback(result.usedAutomaticPortFallback);
+      if (result.started) await refreshMeetings();
     }).then(async () => {
       if (appState.network.status === "online") await refreshMeetings();
     });
@@ -424,8 +429,7 @@
     if (!snapshot) return;
     updateSnapshot(snapshot);
     void action(refreshTransfers);
-    ipv4 = snapshot.config.network.preferred_port_ipv4;
-    ipv6 = snapshot.config.network.preferred_port_ipv6;
+    port = snapshot.config.network.preferred_port;
     appState.page = "pals";
     if (offlinePreviewRequested || !snapshot.autoStartNetwork) {
       appState.network = { status: "offline", error: null };
@@ -436,7 +440,9 @@
     }
     void action(async () => {
       appState.network = { status: "starting", error: null };
-      if (await commands.startNetwork()) appState.network = { status: "online", error: null };
+      const result = await commands.startNetwork();
+      if (result.started) appState.network = { status: "online", error: null };
+      notifyPortFallback(result.usedAutomaticPortFallback);
     });
   }
 
@@ -450,9 +456,16 @@
     if (appState.network.status === "starting") return;
     appState.network = { status: "starting", error: null };
     const started = await action(() => commands.startNetwork());
-    if (started) {
+    if (started?.started) {
       appState.network = { status: "online", error: null };
+      notifyPortFallback(started.usedAutomaticPortFallback);
       await refreshMeetings();
+    }
+  }
+
+  function notifyPortFallback(usedFallback: boolean): void {
+    if (usedFallback) {
+      appState.notice = "The preferred network port is already in use. Connected using an automatically assigned port instead.";
     }
   }
 
@@ -629,15 +642,69 @@
     const attachment = message.attachment;
     if (!attachment || !attachment.mediaType.startsWith("image/")) return;
     mediaShareTarget = "";
+    mediaDownloadStarted = false;
+    closeMediaViewer();
     const preview = attachmentPreview(attachment);
     mediaViewer = { message, src: preview ?? "", cached: false };
-    if (message.direction !== "incoming") return;
-    const path = await action(() =>
-      commands.getChatAttachmentCachePath(message.palId, message.id)
-    );
-    if (path && mediaViewer?.message.id === message.id) {
-      mediaViewer = { message, src: convertFileSrc(path), cached: true };
+    if (isBrowserPreview) return;
+    if (message.direction === "outgoing") {
+      const bytes = await action(() =>
+        commands.readOutgoingChatMedia(message.palId, message.id)
+      );
+      if (bytes?.length && mediaViewer?.message.id === message.id) {
+        setFullMediaSource(message, bytes);
+      }
+    } else {
+      const bytes = await action(() =>
+        commands.readIncomingChatMedia(message.palId, message.id)
+      );
+      if (bytes?.length && mediaViewer?.message.id === message.id) {
+        setFullMediaSource(message, bytes);
+      } else if (await action(() =>
+        commands.hasCachedChatAttachment(message.palId, message.id)
+      )) {
+        if (mediaViewer?.message.id === message.id) {
+          mediaViewer = { message, src: mediaViewer.src, cached: true };
+        }
+      }
     }
+  }
+
+  function setFullMediaSource(message: ChatMessage, bytes: number[]): void {
+    if (mediaViewer?.message.id !== message.id || !message.attachment) return;
+    const oldUrl = fullMediaUrls.get(message.id);
+    if (oldUrl) URL.revokeObjectURL(oldUrl);
+    const url = URL.createObjectURL(new Blob(
+      [Uint8Array.from(bytes)],
+      { type: message.attachment.mediaType }
+    ));
+    fullMediaUrls.set(message.id, url);
+    mediaViewer = { message, src: url, cached: true };
+  }
+
+  function closeMediaViewer(): void {
+    if (mediaViewer) {
+      const fullUrl = fullMediaUrls.get(mediaViewer.message.id);
+      if (fullUrl) {
+        URL.revokeObjectURL(fullUrl);
+        fullMediaUrls.delete(mediaViewer.message.id);
+      }
+    }
+    mediaViewer = null;
+  }
+
+  async function downloadViewerMedia(): Promise<void> {
+    const message = mediaViewer?.message;
+    if (!message || message.direction !== "incoming" || mediaDownloadStarted) return;
+    mediaDownloadStarted = true;
+    const transferId = await action(() =>
+      commands.downloadChatMediaToCache(message.palId, message.id)
+    );
+    if (transferId === undefined) {
+      mediaDownloadStarted = false;
+      return;
+    }
+    await action(refreshTransfers);
   }
 
   async function saveViewedAttachment(): Promise<void> {
@@ -651,7 +718,7 @@
       commands.saveChatAttachment(message.palId, message.id, destination)
     );
     if (result !== undefined && result !== null) await action(refreshTransfers);
-    mediaViewer = null;
+    closeMediaViewer();
   }
 
   async function shareViewedAttachment(): Promise<void> {
@@ -674,7 +741,7 @@
     }
     if (message) {
       await Promise.all([refreshTransfers(), refreshPals()]);
-      mediaViewer = null;
+      closeMediaViewer();
     }
   }
 
@@ -712,8 +779,7 @@
     if (tab === "network" && !isBrowserPreview) {
       await action(async () => {
         const config = await commands.getConfig();
-        ipv4 = config.network.preferred_port_ipv4;
-        ipv6 = config.network.preferred_port_ipv6;
+        port = config.network.preferred_port;
       });
     }
   }
@@ -794,7 +860,7 @@
       return;
     }
     await action(async () => {
-      await commands.setPreferredPorts(Number(ipv4), Number(ipv6));
+      await commands.setPreferredPort(Number(port));
       appState.notice = "Network settings saved.";
     });
   }
@@ -904,6 +970,7 @@
       document.removeEventListener("keydown", toggleSpoiler);
       eventUnlisteners.forEach((unlisten) => unlisten());
       previewUrls.forEach((url) => URL.revokeObjectURL(url));
+      fullMediaUrls.forEach((url) => URL.revokeObjectURL(url));
     };
   });
 </script>
@@ -914,7 +981,7 @@
 
 <svelte:window
   onmousedown={startWindowDrag}
-  onkeydown={(event) => { if (event.key === "Escape") mediaViewer = null; }}
+  onkeydown={(event) => { if (event.key === "Escape") closeMediaViewer(); }}
 />
 
 <div class="window-shell">
@@ -938,9 +1005,9 @@
       <p class="eyebrow">A little closer, wherever you are</p>
       <h1>Welcome to Pal2Pal!</h1>
       <p class="muted intro">A private place to chat and share files with your Pals. Your messages and files stay yours.</p>
-      <form onsubmit={(event) => { event.preventDefault(); void createIdentity(); }}>
+      <form autocomplete="off" onsubmit={(event) => { event.preventDefault(); void createIdentity(); }}>
         <label for="display-name">What should your Pals call you?</label>
-        <input id="display-name" bind:value={displayName} maxlength="32" placeholder="Choose a display name" autocomplete="off" />
+        <input id="display-name" name="pal2pal-display-name" bind:value={displayName} maxlength="32" placeholder="Choose a display name" autocomplete="new-password" />
         <p class="hint">It can be anything — you don't need to use your real name.</p>
         {#if onboardingError}<p class="field-error" role="alert">{onboardingError}</p>{/if}
         <button class:wiggle class="primary wide" type="submit">Get started <span aria-hidden="true">→</span></button>
@@ -1152,7 +1219,7 @@
                 </div>
                 <p class="muted appearance-note">System settings follow your device’s locale and time zone. Your choices are saved on this device.</p>
               {:else if appState.settingsTab === "network"}
-                <div class="card-heading"><h2>Network</h2></div><p class="muted">Choose preferred ports for your local endpoint. Set either port to 0 to let the operating system choose.</p><div class="port-fields"><label>Preferred IPv4 port<input type="number" min="0" max="65535" bind:value={ipv4} /></label><label>Preferred IPv6 port<input type="number" min="0" max="65535" bind:value={ipv6} /></label></div>{#if advancedSettings}<div class="advanced-note"><strong>Advanced</strong><p>Automatic port selection uses the operating system's available port. Changes apply when the endpoint next starts.</p></div>{/if}<button class="primary" onclick={() => void savePorts()}>Save settings</button>
+                <div class="card-heading"><h2>Network</h2></div><p class="muted">Choose a preferred port for your local endpoint. It is used for both IPv4 and IPv6. Set it to 0 to let the operating system choose.</p><div class="port-fields"><label>Preferred port<input type="number" min="0" max="65535" bind:value={port} /></label></div>{#if advancedSettings}<div class="advanced-note"><strong>Advanced</strong><p>Automatic port selection uses the operating system's available port. Changes apply when the endpoint next starts.</p></div>{/if}<button class="primary" onclick={() => void savePorts()}>Save settings</button>
               {:else}
                 <div class="card-heading"><h2>{appState.settingsTab === "backups" ? "Backups" : appState.settingsTab === "cache" ? "Cache management" : "Monitor console"}</h2></div><div class="coming-soon"><span>✦</span><h3>Coming later</h3><p class="muted">This space is ready for future Pal2Pal features.</p></div>
               {/if}
@@ -1162,13 +1229,13 @@
       {/if}
     </main>
   {#if mediaViewer}
-    <div class="media-viewer-backdrop" role="presentation" onclick={(event) => { if (event.target === event.currentTarget) mediaViewer = null; }}>
+    <div class="media-viewer-backdrop" role="presentation" onclick={(event) => { if (event.target === event.currentTarget) closeMediaViewer(); }}>
       <dialog open class="media-viewer" aria-label={mediaViewer.message.attachment?.name ?? "Image viewer"}>
-        <button class="media-viewer-close" aria-label="Close image viewer" onclick={() => mediaViewer = null}>×</button>
+        <button class="media-viewer-close" aria-label="Close image viewer" onclick={closeMediaViewer}>×</button>
         {#if mediaViewer.src}
           <img class="media-viewer-image" src={mediaViewer.src} alt={mediaViewer.message.attachment?.name ?? "Shared image"} />
         {:else}
-          <p>Image preview unavailable.</p>
+          <p>{mediaViewer.message.direction === "incoming" ? "The full image is not on this device yet." : "Image preview unavailable."}</p>
         {/if}
         <footer class="media-viewer-footer">
           <div class="media-viewer-details">
@@ -1176,6 +1243,11 @@
             <small>{mediaViewer.message.attachment ? formatBytes(mediaViewer.message.attachment.size) : ""}</small>
           </div>
           {#if mediaViewer.message.direction === "incoming"}
+            {#if !mediaViewer.cached}
+              <button class="secondary compact" disabled={mediaDownloadStarted} onclick={() => void downloadViewerMedia()}>
+                {mediaDownloadStarted ? "Downloading…" : "Download original"}
+              </button>
+            {/if}
             <button class="secondary compact" disabled={!mediaViewer.cached} onclick={() => void saveViewedAttachment()}>Save as…</button>
             <select aria-label="Share image with" bind:value={mediaShareTarget}>
               <option value="">Share with a Pal…</option>

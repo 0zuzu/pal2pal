@@ -57,6 +57,13 @@ struct NetworkStatus {
     error: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkStartResult {
+    started: bool,
+    used_automatic_port_fallback: bool,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ChatAttachmentRecord {
@@ -290,10 +297,16 @@ async fn load_local_state(
 }
 
 #[tauri::command]
-async fn start_network(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+async fn start_network(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<NetworkStartResult, String> {
     let _lifecycle = state.lifecycle.lock().await;
     if optional_core(&state).await.is_some() {
-        return Ok(true);
+        return Ok(NetworkStartResult {
+            started: true,
+            used_automatic_port_fallback: false,
+        });
     }
     if state.shutdown_started.load(Ordering::Acquire) {
         return Err("application is shutting down".to_owned());
@@ -305,6 +318,7 @@ async fn start_network(app: AppHandle, state: State<'_, AppState>) -> Result<boo
 
     match Core::start_network(local).await {
         Ok(mut core) => {
+            let used_automatic_port_fallback = core.used_automatic_port_fallback();
             let event_receivers = match core.take_event_receivers() {
                 Ok(receivers) => receivers,
                 Err(error) => {
@@ -321,7 +335,10 @@ async fn start_network(app: AppHandle, state: State<'_, AppState>) -> Result<boo
             *state.core.lock().await = Some(core);
             state.network_starting.store(false, Ordering::Release);
             emit_network_status(&app, &state).await;
-            Ok(true)
+            Ok(NetworkStartResult {
+                started: true,
+                used_automatic_port_fallback,
+            })
         }
         Err(error) => {
             let error = format!("{error:#}");
@@ -563,17 +580,58 @@ async fn start_chat_attachment_download(
 }
 
 #[tauri::command]
-async fn get_chat_attachment_cache_path(
+async fn read_outgoing_chat_media(
     state: State<'_, AppState>,
     pal_id: String,
     message_id: String,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Vec<u8>>, String> {
     let pal_id = parse_pal_id(&pal_id)?;
-    running_local(&state)
+    running_core(&state)
         .await?
-        .chat_attachment_cache_path_for_pal(pal_id, &message_id)
+        .read_outgoing_chat_media_for_pal(pal_id, &message_id)
         .await
-        .map(|path| path.map(|path| path.display().to_string()))
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn read_incoming_chat_media(
+    state: State<'_, AppState>,
+    pal_id: String,
+    message_id: String,
+) -> Result<Option<Vec<u8>>, String> {
+    let pal_id = parse_pal_id(&pal_id)?;
+    running_core(&state)
+        .await?
+        .read_incoming_chat_media_for_pal(pal_id, &message_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn has_cached_chat_attachment(
+    state: State<'_, AppState>,
+    pal_id: String,
+    message_id: String,
+) -> Result<bool, String> {
+    let pal_id = parse_pal_id(&pal_id)?;
+    running_core(&state)
+        .await?
+        .has_cached_chat_attachment_for_pal(pal_id, &message_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn download_chat_media_to_cache(
+    state: State<'_, AppState>,
+    pal_id: String,
+    message_id: String,
+) -> Result<Option<u64>, String> {
+    let pal_id = parse_pal_id(&pal_id)?;
+    running_core(&state)
+        .await?
+        .download_chat_media_to_cache_for_pal(pal_id, &message_id)
+        .await
         .map_err(|error| format!("{error:#}"))
 }
 
@@ -791,18 +849,11 @@ async fn get_config(state: State<'_, AppState>) -> Result<Config, String> {
 }
 
 #[tauri::command]
-async fn set_preferred_ports(
-    state: State<'_, AppState>,
-    ipv4: u16,
-    ipv6: u16,
-) -> Result<(), String> {
+async fn set_preferred_port(state: State<'_, AppState>, port: u16) -> Result<(), String> {
     let local = running_local(&state).await?;
     local
         .config
-        .update(|config| {
-            config.network.preferred_port_ipv4 = ipv4;
-            config.network.preferred_port_ipv6 = ipv6;
-        })
+        .update(|config| config.network.preferred_port = port)
         .map_err(|error| format!("{error:#}"))
 }
 
@@ -846,7 +897,10 @@ fn main() {
             send_file_attachment,
             send_chat_media,
             start_chat_attachment_download,
-            get_chat_attachment_cache_path,
+            read_outgoing_chat_media,
+            read_incoming_chat_media,
+            has_cached_chat_attachment,
+            download_chat_media_to_cache,
             save_chat_attachment,
             share_chat_attachment,
             retry_chat_message,
@@ -856,7 +910,7 @@ fn main() {
             revoke_file_offer,
             list_transfers,
             get_config,
-            set_preferred_ports
+            set_preferred_port
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Pal2Pal");

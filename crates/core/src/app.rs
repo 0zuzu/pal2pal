@@ -202,32 +202,6 @@ impl LocalSession {
             .await
     }
 
-    pub async fn chat_attachment_cache_path_for_pal(
-        &self,
-        pal_id: PalId,
-        message_id: &str,
-    ) -> Result<Option<PathBuf>> {
-        let endpoint_id = self.endpoint_id_for_pal_id(pal_id).await?;
-        let Some(attachment) = self
-            .message_store
-            .incoming_attachment(endpoint_id, message_id)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let path = incoming_media_cache_path(&self.store_dir, pal_id, &attachment);
-        match tokio::fs::metadata(&path).await {
-            Ok(metadata) if metadata.is_file() && metadata.len() == attachment.size => {
-                Ok(Some(path))
-            }
-            Ok(_) => Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => {
-                Err(error).with_context(|| format!("cannot inspect media cache {}", path.display()))
-            }
-        }
-    }
-
     pub async fn mark_chat_read(&self, remote: EndpointId, through_local_seq: i64) -> Result<i64> {
         self.message_store
             .mark_read(remote, through_local_seq)
@@ -295,6 +269,7 @@ pub struct Core {
     pal_directory: PalDirectory,
     pub monitor: Monitor,
     pub config: Arc<ConfigStore>,
+    used_automatic_port_fallback: bool,
     pub chat: Arc<ChatService>,
     pub meeting: MeetingService,
     pub transfers: Arc<TransferService>,
@@ -340,27 +315,46 @@ impl Core {
             .service_name(APP_NAME)
             .addr_filter(lan_address_family_filter())
             .build(local_endpoint_id)?;
-        let endpoint = Endpoint::builder(presets::N0)
-            .secret_key(identity.secret_key.clone())
-            .address_lookup(LanAddressLookup::new(mdns.clone()))
-            .transport_config(transfer::quic_transport_config())
-            .hooks(AuthorizationHook::new(
-                local_endpoint_id,
-                pals.clone(),
-                address_cache.clone(),
-                vec![
-                    iroh_ping::ALPN.to_vec(),
-                    chat::ALPN.to_vec(),
-                    iroh_blobs::ALPN.to_vec(),
-                    bench::ALPN.to_vec(),
-                ],
-                monitor.clone(),
-                task_supervisor.clone(),
-            ))
-            .bind_addr(format!("0.0.0.0:{}", settings.network.preferred_port_ipv4).as_str())?
-            .bind_addr(format!("[::]:{}", settings.network.preferred_port_ipv6).as_str())?
+        let build_endpoint = |port| {
+            Endpoint::builder(presets::N0)
+                .secret_key(identity.secret_key.clone())
+                .address_lookup(LanAddressLookup::new(mdns.clone()))
+                .transport_config(transfer::quic_transport_config())
+                .hooks(AuthorizationHook::new(
+                    local_endpoint_id,
+                    pals.clone(),
+                    address_cache.clone(),
+                    vec![
+                        iroh_ping::ALPN.to_vec(),
+                        chat::ALPN.to_vec(),
+                        iroh_blobs::ALPN.to_vec(),
+                        bench::ALPN.to_vec(),
+                    ],
+                    monitor.clone(),
+                    task_supervisor.clone(),
+                ))
+                .bind_addr(format!("0.0.0.0:{port}").as_str())?
+                .bind_addr(format!("[::]:{port}").as_str())
+        };
+        let mut used_automatic_port_fallback = false;
+        let endpoint = match build_endpoint(settings.network.preferred_port)?
             .bind()
-            .await?;
+            .await
+        {
+            Ok(endpoint) => endpoint,
+            Err(iroh::endpoint::BindError::Sockets { source, .. })
+                if source.kind() == std::io::ErrorKind::AddrInUse
+                    && settings.network.preferred_port != 0 =>
+            {
+                monitor.log(format!(
+                    "preferred endpoint port {} is occupied; using automatic port selection",
+                    settings.network.preferred_port
+                ));
+                used_automatic_port_fallback = true;
+                build_endpoint(0)?.bind().await?
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         let mut mdns_events = mdns.subscribe().await;
         let mdns_pals = pals.clone();
@@ -620,6 +614,7 @@ impl Core {
             pal_directory,
             monitor,
             config,
+            used_automatic_port_fallback,
             chat,
             meeting,
             transfers,
@@ -632,6 +627,10 @@ impl Core {
                 meeting: meeting_events,
             }),
         })
+    }
+
+    pub fn used_automatic_port_fallback(&self) -> bool {
+        self.used_automatic_port_fallback
     }
 
     pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<String> {
@@ -778,6 +777,142 @@ impl Core {
         if !attachment.auto_downloadable() || attachment.size > AUTO_DOWNLOAD_MEDIA_LIMIT {
             return Ok(None);
         }
+        let destination = self.incoming_media_cache_path(pal_id, &attachment);
+        if self
+            .cached_attachment_exists(&destination, attachment.size)
+            .await?
+        {
+            return Ok(None);
+        }
+        tokio::fs::create_dir_all(destination.parent().unwrap_or(&self._local.store_dir))
+            .await
+            .with_context(|| {
+                format!(
+                    "cannot create media cache folder for {}",
+                    destination.display()
+                )
+            })?;
+        self.transfers
+            .get(
+                transfer::OfferTicket {
+                    from: pal_id,
+                    offer: attachment.offer(),
+                },
+                Some(&destination),
+            )
+            .await
+            .map(Some)
+    }
+
+    pub async fn read_outgoing_chat_media_for_pal(
+        &self,
+        pal_id: PalId,
+        message_id: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        const MAX_VIEW_BYTES: u64 = 64 * 1024 * 1024;
+        let endpoint_id = self._local.endpoint_id_for_pal_id(pal_id).await?;
+        let Some(attachment) = self
+            .chat
+            .outgoing_attachment(endpoint_id, message_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            attachment.media_type.starts_with("image/"),
+            "chat attachment is not an image"
+        );
+        if attachment.size > MAX_VIEW_BYTES {
+            return Ok(None);
+        }
+        let Some(offer) = self.transfers.offers().into_iter().find(|offer| {
+            offer.offer.id == attachment.grant_id && offer.recipients.contains(&pal_id)
+        }) else {
+            return Ok(None);
+        };
+        ensure!(
+            offer.file_unchanged(),
+            "shared image changed after it was sent"
+        );
+        let bytes = tokio::fs::read(&offer.path)
+            .await
+            .with_context(|| format!("cannot read shared image {}", offer.path.display()))?;
+        ensure!(
+            bytes.len() as u64 == attachment.size
+                && iroh_blobs::Hash::new(&bytes) == attachment.hash,
+            "shared image no longer matches the sent attachment"
+        );
+        Ok(Some(bytes))
+    }
+
+    pub async fn read_incoming_chat_media_for_pal(
+        &self,
+        pal_id: PalId,
+        message_id: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        const MAX_VIEW_BYTES: u64 = 64 * 1024 * 1024;
+        let endpoint_id = self._local.endpoint_id_for_pal_id(pal_id).await?;
+        let Some(attachment) = self
+            .chat
+            .incoming_attachment(endpoint_id, message_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            attachment.media_type.starts_with("image/"),
+            "chat attachment is not an image"
+        );
+        if attachment.size > MAX_VIEW_BYTES {
+            return Ok(None);
+        }
+        let path = self.incoming_media_cache_path(pal_id, &attachment);
+        if !self
+            .cached_attachment_exists(&path, attachment.size)
+            .await?
+        {
+            return Ok(None);
+        }
+        let bytes = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("cannot read cached chat image {}", path.display()))?;
+        ensure!(
+            bytes.len() as u64 == attachment.size
+                && iroh_blobs::Hash::new(&bytes) == attachment.hash,
+            "cached chat image does not match the received attachment"
+        );
+        Ok(Some(bytes))
+    }
+
+    pub async fn has_cached_chat_attachment_for_pal(
+        &self,
+        pal_id: PalId,
+        message_id: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .chat_attachment_cache_path_for_pal(pal_id, message_id)
+            .await?
+            .is_some())
+    }
+
+    pub async fn download_chat_media_to_cache_for_pal(
+        &self,
+        pal_id: PalId,
+        message_id: &str,
+    ) -> Result<Option<u64>> {
+        let endpoint_id = self._local.endpoint_id_for_pal_id(pal_id).await?;
+        let Some(attachment) = self
+            .chat
+            .incoming_attachment(endpoint_id, message_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            attachment.media_type.starts_with("image/"),
+            "chat attachment is not an image"
+        );
+
         let destination = self.incoming_media_cache_path(pal_id, &attachment);
         if self
             .cached_attachment_exists(&destination, attachment.size)

@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import type {
@@ -8,6 +8,7 @@ import type {
   Config,
   FileOffer,
   InviteTicket,
+  NetworkStartResult,
   NetworkStatus,
   OpenInvite,
   PalSummary,
@@ -22,7 +23,7 @@ export const isBrowserPreview = offlinePreviewRequested && !isTauri();
 export const commands = {
   loadLocalState: (displayName: string | null = null) =>
     invoke<BootstrapSnapshot | null>("load_local_state", { displayName }),
-  startNetwork: () => invoke<boolean>("start_network"),
+  startNetwork: () => invoke<NetworkStartResult>("start_network"),
   stopNetwork: () => invoke<void>("stop_network"),
   getNetworkStatus: () => invoke<NetworkStatus>("get_network_status"),
   listPalSummaries: () => invoke<PalSummary[]>("list_pal_summaries"),
@@ -63,8 +64,14 @@ export const commands = {
   }),
   startChatAttachmentDownload: (palId: string, messageId: string, destination: string | null) =>
     invoke<number>("start_chat_attachment_download", { palId, messageId, destination }),
-  getChatAttachmentCachePath: (palId: string, messageId: string) =>
-    invoke<string | null>("get_chat_attachment_cache_path", { palId, messageId }),
+  readOutgoingChatMedia: (palId: string, messageId: string) =>
+    invoke<number[] | null>("read_outgoing_chat_media", { palId, messageId }),
+  readIncomingChatMedia: (palId: string, messageId: string) =>
+    invoke<number[] | null>("read_incoming_chat_media", { palId, messageId }),
+  hasCachedChatAttachment: (palId: string, messageId: string) =>
+    invoke<boolean>("has_cached_chat_attachment", { palId, messageId }),
+  downloadChatMediaToCache: (palId: string, messageId: string) =>
+    invoke<number | null>("download_chat_media_to_cache", { palId, messageId }),
   saveChatAttachment: (palId: string, messageId: string, destination: string) =>
     invoke<number | null>("save_chat_attachment", { palId, messageId, destination }),
   shareChatAttachment: (sourcePalId: string, messageId: string, targetPalId: string) =>
@@ -79,11 +86,10 @@ export const commands = {
   revokeFileOffer: (id: string) => invoke<void>("revoke_file_offer", { id }),
   listTransfers: () => invoke<Transfer[]>("list_transfers"),
   getConfig: () => invoke<Config>("get_config"),
-  setPreferredPorts: (ipv4: number, ipv6: number) =>
-    invoke<void>("set_preferred_ports", { ipv4, ipv6 })
+  setPreferredPort: (port: number) =>
+    invoke<void>("set_preferred_port", { port })
 };
 
-export { convertFileSrc };
 
 export const events = {
   chat: (handler: (event: ChatEvent) => void) => listen<ChatEvent>("chat-event", (event) => handler(event.payload)),

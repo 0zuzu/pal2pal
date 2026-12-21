@@ -9,12 +9,6 @@
   },
   "app": {
     "withGlobalTauri": true,
-    "security": {
-      "assetProtocol": {
-        "enable": true,
-        "scope": ["$LOCALDATA/Pal2Pal/chat-history/**/media-cache/**"]
-      }
-    },
     "windows": [
       {
         "title": "Pal2Pal",

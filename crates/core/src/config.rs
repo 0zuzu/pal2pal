@@ -38,15 +38,14 @@ impl Default for Config {
 #[serde(default)]
 pub struct NetworkConfig {
     /// 0 = let the OS choose. Otherwise 1024-65535.
-    pub preferred_port_ipv4: u16,
-    pub preferred_port_ipv6: u16,
+    #[serde(alias = "preferred_port_ipv4")]
+    pub preferred_port: u16,
 }
 
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
-            preferred_port_ipv4: 24680,
-            preferred_port_ipv6: 24681,
+            preferred_port: 24680,
         }
     }
 }
@@ -85,13 +84,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        for (name, port) in [
-            ("IPv4", self.network.preferred_port_ipv4),
-            ("IPv6", self.network.preferred_port_ipv6),
-        ] {
-            if port != 0 && port < 1024 {
-                bail!("{name} port must be 0 (automatic) or 1024-65535, got {port}");
-            }
+        let port = self.network.preferred_port;
+        if port != 0 && port < 1024 {
+            bail!("Port must be 0 (automatic) or 1024-65535, got {port}");
         }
         if let Some(dir) = &self.files.download_dir {
             ensure!(
@@ -217,15 +212,28 @@ mod tests {
     fn load_reads_settings_from_path() {
         let path = test_path();
         let mut config = Config::default();
-        config.network.preferred_port_ipv4 = 30001;
+        config.network.preferred_port = 30001;
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
 
         let (store, status) = ConfigStore::load(path.clone());
 
         assert!(matches!(status, LoadStatus::Loaded));
-        assert_eq!(store.get().network.preferred_port_ipv4, 30001);
+        assert_eq!(store.get().network.preferred_port, 30001);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn old_network_settings_keep_the_ipv4_port() {
+        let config =
+            Config::parse("[network]\npreferred_port_ipv4 = 30001\npreferred_port_ipv6 = 30002\n")
+                .unwrap();
+
+        assert_eq!(config.network.preferred_port, 30001);
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(serialized.contains("preferred_port = 30001"));
+        assert!(!serialized.contains("preferred_port_ipv4"));
+        assert!(!serialized.contains("preferred_port_ipv6"));
     }
 
     #[test]
@@ -244,17 +252,17 @@ mod tests {
         let receiver = store.subscribe();
 
         store
-            .update(|config| config.network.preferred_port_ipv4 = 30002)
+            .update(|config| config.network.preferred_port = 30002)
             .unwrap();
         store
-            .update(|config| config.network.preferred_port_ipv4 = 30003)
+            .update(|config| config.network.preferred_port = 30003)
             .unwrap();
 
         assert!(receiver.has_changed().unwrap());
-        assert_eq!(receiver.borrow().network.preferred_port_ipv4, 30003);
+        assert_eq!(receiver.borrow().network.preferred_port, 30003);
         let (reloaded, status) = ConfigStore::load(path.clone());
         assert!(matches!(status, LoadStatus::Loaded));
-        assert_eq!(reloaded.get().network.preferred_port_ipv4, 30003);
+        assert_eq!(reloaded.get().network.preferred_port, 30003);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
