@@ -1579,6 +1579,61 @@ fn decode_base36(encoded: &str) -> Result<u64> {
     })
 }
 
+fn generate_secret() -> [u8; 4] {
+    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut secret = [0; 4];
+    let mut filled = 0;
+    let mut random = [0; 8];
+    let mut rng = rand::rng();
+    while filled < secret.len() {
+        rng.fill_bytes(&mut random);
+        for byte in random {
+            if byte < 248 {
+                secret[filled] = ALPHABET[(byte % ALPHABET.len() as u8) as usize];
+                filled += 1;
+                if filled == secret.len() {
+                    break;
+                }
+            }
+        }
+    }
+    secret
+}
+
+fn encode_base36(mut value: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut encoded = Vec::new();
+    loop {
+        encoded.push(DIGITS[(value % 36) as usize] as char);
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    encoded.into_iter().rev().collect()
+}
+
+fn decode_base36(encoded: &str) -> Result<u64> {
+    if encoded.is_empty()
+        || !encoded
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'z').contains(&byte))
+    {
+        bail!("invalid meeting ticket expiration");
+    }
+    encoded.bytes().try_fold(0u64, |value, byte| {
+        let digit = match byte {
+            b'0'..=b'9' => u64::from(byte - b'0'),
+            b'a'..=b'z' => u64::from(byte - b'a' + 10),
+            _ => unreachable!(),
+        };
+        value
+            .checked_mul(36)
+            .and_then(|value| value.checked_add(digit))
+            .ok_or_else(|| anyhow!("meeting ticket expiration overflow"))
+    })
+}
+
 fn request_summary(request: StoredRequest) -> PendingRequestSummary {
     PendingRequestSummary {
         request_id: hex::encode(request.request_id),
