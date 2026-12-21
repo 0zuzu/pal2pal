@@ -13,9 +13,10 @@ use tokio::sync::{Mutex, RwLock};
 use crate::{
     address_cache::{PeerAddressCache, unix_now},
     identity,
+    pal_id::PalId,
 };
 
-const PALS_FILE_NAME: &str = "pals.json";
+const PALS_FILE_NAME: &str = "pals-v2.json";
 const MAX_DISPLAY_NAME_LEN: usize = 32;
 const MAX_ABOUT_ME_LEN: usize = 4096;
 
@@ -23,6 +24,7 @@ const MAX_ABOUT_ME_LEN: usize = 4096;
 pub struct PalProfile {
     pub display_name: String,
     pub about_me: String,
+    /// Unix timestamp in seconds.
     #[serde(default)]
     pub created_at: u64,
 }
@@ -44,6 +46,7 @@ impl PalProfile {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Pal {
+    pub pal_id: PalId,
     // Relay addresses are discovered via DNS/PKARR address lookup.
     pub endpoint_id: EndpointId,
     #[serde(flatten)]
@@ -99,13 +102,34 @@ impl Pals {
         self.pals.iter().find(|pal| &pal.endpoint_id == endpoint_id)
     }
 
+    pub fn get_by_id(&self, pal_id: &PalId) -> Option<&Pal> {
+        self.pals.iter().find(|pal| &pal.pal_id == pal_id)
+    }
+
+    pub fn id_for_endpoint(&self, endpoint_id: &EndpointId) -> Option<PalId> {
+        self.get(endpoint_id).map(|pal| pal.pal_id)
+    }
+
+    fn validate_identity_mapping(&self, pal_id: PalId, endpoint_id: EndpointId) -> Result<()> {
+        if self
+            .get(&endpoint_id)
+            .is_some_and(|existing| existing.pal_id != pal_id)
+            || self
+                .get_by_id(&pal_id)
+                .is_some_and(|existing| existing.endpoint_id != endpoint_id)
+        {
+            bail!("Pal identity is already associated with a different endpoint");
+        }
+        Ok(())
+    }
+
     pub fn contains(&self, endpoint_id: &EndpointId) -> bool {
         self.get(endpoint_id).is_some()
     }
 
     pub fn add(&mut self, pal: Pal) -> Result<()> {
         pal.profile.validate()?;
-        if self.contains(&pal.endpoint_id) {
+        if self.contains(&pal.endpoint_id) || self.get_by_id(&pal.pal_id).is_some() {
             bail!("Pal {} already exists", pal.endpoint_id);
         }
 
@@ -118,11 +142,14 @@ impl Pals {
 
     pub fn upsert(&mut self, pal: Pal) -> Result<()> {
         pal.profile.validate()?;
+        self.validate_identity_mapping(pal.pal_id, pal.endpoint_id)?;
         let mut next = self.pals.clone();
-        if let Some(existing) = next
-            .iter_mut()
-            .find(|existing| existing.endpoint_id == pal.endpoint_id)
-        {
+        if let Some(existing) = next.iter_mut().find(|existing| {
+            existing.endpoint_id == pal.endpoint_id || existing.pal_id == pal.pal_id
+        }) {
+            if existing.endpoint_id != pal.endpoint_id || existing.pal_id != pal.pal_id {
+                bail!("Pal identity is already associated with a different endpoint");
+            }
             *existing = pal;
         } else {
             next.push(pal);
@@ -194,6 +221,7 @@ impl Pals {
 
 #[derive(Clone)]
 pub(crate) struct PalDirectory {
+    local_pal_id: PalId,
     local_endpoint_id: EndpointId,
     pals: Arc<RwLock<Pals>>,
     address_cache: Arc<RwLock<PeerAddressCache>>,
@@ -203,12 +231,14 @@ pub(crate) struct PalDirectory {
 
 impl PalDirectory {
     pub(crate) fn new(
+        local_pal_id: PalId,
         local_endpoint_id: EndpointId,
         pals: Arc<RwLock<Pals>>,
         address_cache: Arc<RwLock<PeerAddressCache>>,
         resume_downloads: Arc<dyn Fn(EndpointId) -> Result<()> + Send + Sync>,
     ) -> Self {
         Self {
+            local_pal_id,
             local_endpoint_id,
             pals,
             address_cache,
@@ -219,15 +249,23 @@ impl PalDirectory {
 
     pub(crate) async fn add_pal(
         &self,
+        pal_id: PalId,
         profile: PalProfile,
         addr: EndpointAddr,
-    ) -> Result<EndpointId> {
+    ) -> Result<PalId> {
         let _changes = self.changes.lock().await;
         let endpoint_id = addr.id;
+        if pal_id == self.local_pal_id {
+            bail!("cannot add your own Pal identity");
+        }
         if endpoint_id == self.local_endpoint_id {
             bail!("cannot add your own endpoint as a Pal");
         }
         profile.validate()?;
+        self.pals
+            .read()
+            .await
+            .validate_identity_mapping(pal_id, endpoint_id)?;
         self.address_cache
             .write()
             .await
@@ -239,12 +277,13 @@ impl PalDirectory {
             .await
             .context("Pal address cache could not be persisted")?;
         self.pals.write().await.upsert(Pal {
+            pal_id,
             endpoint_id,
             profile,
         })?;
         (self.resume_downloads)(endpoint_id)
             .map_err(|error| error.context("failed to resume downloads from the new Pal"))?;
-        Ok(endpoint_id)
+        Ok(pal_id)
     }
 
     pub(crate) async fn remove_pal(&self, endpoint_id: EndpointId) -> Result<bool> {
@@ -278,6 +317,7 @@ mod tests {
             SecretKey::generate().public()
         ));
         let local = SecretKey::generate().public();
+        let local_pal_id = PalId::new();
         let remote = SecretKey::generate().public();
         let pals = Arc::new(RwLock::new(Pals::open(root.join("pals.json")).unwrap()));
         let cache = Arc::new(RwLock::new(
@@ -286,6 +326,7 @@ mod tests {
         let resumed = Arc::new(StdMutex::new(Vec::new()));
         let resumed_hook = resumed.clone();
         let directory = PalDirectory::new(
+            local_pal_id,
             local,
             pals.clone(),
             cache.clone(),
@@ -301,9 +342,17 @@ mod tests {
         };
         let addr =
             EndpointAddr::new(remote).with_relay_url("https://relay.example".parse().unwrap());
+        let pal_id = PalId::new();
 
-        assert_eq!(directory.add_pal(profile, addr).await.unwrap(), remote);
+        assert_eq!(
+            directory.add_pal(pal_id, profile, addr).await.unwrap(),
+            pal_id
+        );
         assert!(pals.read().await.contains(&remote));
+        assert_eq!(
+            pals.read().await.get_by_id(&pal_id).unwrap().endpoint_id,
+            remote
+        );
         assert!(
             cache
                 .read()
@@ -322,6 +371,46 @@ mod tests {
                 .get(&remote, unix_now().unwrap())
                 .is_none()
         );
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn pal_directory_rejects_the_local_pal_identity() {
+        let root = std::env::temp_dir().join(format!(
+            "pal2pal-self-directory-test-{}-{}",
+            std::process::id(),
+            SecretKey::generate().public()
+        ));
+        let local = SecretKey::generate().public();
+        let remote = SecretKey::generate().public();
+        let pals = Arc::new(RwLock::new(Pals::open(root.join("pals.json")).unwrap()));
+        let cache = Arc::new(RwLock::new(
+            PeerAddressCache::open(root.join("addresses.json")).unwrap(),
+        ));
+        let local_pal_id = PalId::new();
+        let directory = PalDirectory::new(
+            local_pal_id,
+            local,
+            pals.clone(),
+            cache,
+            Arc::new(|_| Ok(())),
+        );
+        let profile = PalProfile {
+            display_name: "Remote".to_owned(),
+            about_me: String::new(),
+            created_at: 1,
+        };
+        let addr = EndpointAddr::new(remote);
+
+        assert!(
+            directory
+                .add_pal(local_pal_id, profile, addr)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("own Pal identity")
+        );
+        assert!(pals.read().await.list().is_empty());
         let _ = tokio::fs::remove_dir_all(root).await;
     }
 }

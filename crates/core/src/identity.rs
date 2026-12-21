@@ -6,13 +6,16 @@ use iroh::SecretKey;
 use keyring::{Entry, Error as KeyringError};
 use serde::{Deserialize, Serialize};
 
+use crate::pal_id::PalId;
+
 const APP_DIR_NAME: &str = "Pal2Pal";
 const KEYRING_SERVICE: &str = "com.pal2pal.identity";
 const KEYRING_ACCOUNT: &str = "default";
 const MAX_DISPLAY_NAME_LEN: usize = 32;
 const MAX_ABOUT_ME_LEN: usize = 4096;
-const IDENTITY_SCHEMA_VERSION: u32 = 1;
+const IDENTITY_SCHEMA_VERSION: u32 = 2;
 
+#[derive(Clone)]
 pub struct Identity {
     /// The display name.
     pub display_name: String,
@@ -20,6 +23,8 @@ pub struct Identity {
     pub about_me: String,
     /// Timestamp in UTC seconds when the identity was created.
     pub created_at: u64,
+    /// Stable public identity, independent of the current transport key.
+    pub pal_id: PalId,
     /// Persistent storage uses the OS keyring.
     pub secret_key: SecretKey,
 }
@@ -27,6 +32,8 @@ pub struct Identity {
 #[derive(Serialize, Deserialize)]
 struct KeyringIdentity {
     schema_version: u32,
+    #[serde(default)]
+    pal_id: Option<PalId>,
     display_name: String,
     #[serde(default)]
     about_me: String,
@@ -38,6 +45,7 @@ impl KeyringIdentity {
     fn from_identity(identity: &Identity) -> Self {
         Self {
             schema_version: IDENTITY_SCHEMA_VERSION,
+            pal_id: Some(identity.pal_id),
             display_name: identity.display_name.clone(),
             about_me: identity.about_me.clone(),
             created_at: identity.created_at,
@@ -45,21 +53,23 @@ impl KeyringIdentity {
         }
     }
 
-    fn into_identity(self) -> Result<Identity> {
-        if self.schema_version != IDENTITY_SCHEMA_VERSION {
+    fn into_identity(self) -> Result<(Identity, bool)> {
+        if self.schema_version != 1 && self.schema_version != IDENTITY_SCHEMA_VERSION {
             bail!(
                 "unsupported identity schema version {}",
                 self.schema_version
             );
         }
+        let upgraded = self.schema_version != IDENTITY_SCHEMA_VERSION || self.pal_id.is_none();
         let identity = Identity {
             display_name: self.display_name,
             about_me: self.about_me,
             created_at: self.created_at,
+            pal_id: self.pal_id.unwrap_or_default(),
             secret_key: decode_secret_key(&self.secret_key_hex)?,
         };
         validate_identity(&identity)?;
-        Ok(identity)
+        Ok((identity, upgraded))
     }
 }
 
@@ -81,7 +91,15 @@ pub fn load_identity() -> Result<Option<Identity>> {
     }
     let stored: KeyringIdentity =
         serde_json::from_str(&encoded).context("identity data in the OS keyring is corrupt")?;
-    stored.into_identity().map(Some)
+    let (identity, upgraded) = stored.into_identity()?;
+    if upgraded {
+        keyring_entry()?
+            .set_password(&serde_json::to_string(&KeyringIdentity::from_identity(
+                &identity,
+            ))?)
+            .context("failed to persist the stable Pal identity")?;
+    }
+    Ok(Some(identity))
 }
 
 pub fn has_identity() -> Result<bool> {
@@ -101,6 +119,7 @@ pub fn create_identity(display_name: &str) -> Result<Identity> {
         display_name: display_name.to_string(),
         about_me: String::new(),
         created_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        pal_id: PalId::new(),
         secret_key: SecretKey::generate(),
     };
     validate_identity(&identity)?;
@@ -148,4 +167,33 @@ fn validate_identity(identity: &Identity) -> Result<()> {
         bail!("about-me text is too long (max {MAX_ABOUT_ME_LEN} characters)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrading_legacy_identity_preserves_the_key_and_stable_id() {
+        let secret_key = SecretKey::generate();
+        let legacy = KeyringIdentity {
+            schema_version: 1,
+            pal_id: None,
+            display_name: "Pal".to_owned(),
+            about_me: String::new(),
+            created_at: 1,
+            secret_key_hex: hex::encode(secret_key.to_bytes()),
+        };
+
+        let (upgraded, did_upgrade) = legacy.into_identity().unwrap();
+        assert!(did_upgrade);
+        assert_eq!(upgraded.secret_key.public(), secret_key.public());
+
+        let persisted = serde_json::to_string(&KeyringIdentity::from_identity(&upgraded)).unwrap();
+        let stored: KeyringIdentity = serde_json::from_str(&persisted).unwrap();
+        let (reloaded, did_upgrade) = stored.into_identity().unwrap();
+        assert!(!did_upgrade);
+        assert_eq!(reloaded.pal_id, upgraded.pal_id);
+        assert_eq!(reloaded.secret_key.public(), secret_key.public());
+    }
 }

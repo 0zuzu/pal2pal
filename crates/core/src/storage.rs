@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -16,21 +17,33 @@ use tokio_rusqlite::{
     rusqlite::{self, OptionalExtension, Row, Transaction, types::Type},
 };
 
-use crate::{crypto::StorageKey, pals::PalProfile};
+use crate::{
+    crypto::StorageKey,
+    offers::{ChatAttachment, Offer},
+    pal_id::PalId,
+    pals::PalProfile,
+};
 
 const DATABASE_FILE_NAME: &str = "messages-v2.sqlite3";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS messages (
+    local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     peer TEXT NOT NULL,
     id TEXT NOT NULL,
     direction TEXT NOT NULL CHECK (direction IN ('incoming', 'outgoing')),
     body TEXT NOT NULL,
     created_at INTEGER NOT NULL CHECK (created_at >= 0),
-    status TEXT NOT NULL CHECK (status IN ('pending', 'delivered')),
-    PRIMARY KEY (peer, id)
+    status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'failed')),
+    failure_reason TEXT,
+    attachment BLOB,
+    UNIQUE (peer, id)
 );
-CREATE INDEX IF NOT EXISTS messages_peer_created_at
-    ON messages (peer, created_at, id);
+CREATE INDEX IF NOT EXISTS messages_peer_local_seq
+    ON messages (peer, local_seq);
+CREATE TABLE IF NOT EXISTS chat_read_markers (
+    peer TEXT PRIMARY KEY,
+    last_read_seq INTEGER NOT NULL CHECK (last_read_seq >= 0)
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_search
     USING fts5(peer UNINDEXED, id UNINDEXED, body, tokenize = 'unicode61');
 CREATE TABLE IF NOT EXISTS meeting_key (
@@ -51,6 +64,7 @@ CREATE TABLE IF NOT EXISTS meeting_requests (
     request_id TEXT PRIMARY KEY,
     ticket_id TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'declined')),
+    invitee_pal_id TEXT NOT NULL,
     invitee_profile TEXT NOT NULL,
     invitee_main_addr TEXT NOT NULL,
     created_at INTEGER NOT NULL,
@@ -59,6 +73,11 @@ CREATE TABLE IF NOT EXISTS meeting_requests (
 );
 CREATE INDEX IF NOT EXISTS meeting_requests_ticket_state
     ON meeting_requests (ticket_id, state);
+CREATE TABLE IF NOT EXISTS file_grants (
+    grant_id TEXT NOT NULL,
+    pal_id TEXT NOT NULL,
+    PRIMARY KEY (grant_id, pal_id)
+);
 CREATE TABLE IF NOT EXISTS outgoing_invites (
     request_id TEXT PRIMARY KEY,
     ticket TEXT NOT NULL,
@@ -69,7 +88,7 @@ CREATE TABLE IF NOT EXISTS outgoing_invites (
 );
 ";
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 7;
 pub(crate) const MEETING_REQUEST_TTL_SECS: u64 = 24 * 60 * 60;
 #[cfg(test)]
 static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(0);
@@ -85,7 +104,10 @@ pub enum MessageDirection {
 #[serde(rename_all = "snake_case")]
 pub enum MessageStatus {
     Pending,
+    Sending,
+    Retrying,
     Delivered,
+    Failed,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -93,10 +115,26 @@ pub enum MessageStatus {
 pub struct ChatMessage {
     pub id: String,
     pub peer: EndpointId,
+    pub local_seq: i64,
     pub direction: MessageDirection,
     pub body: String,
+    pub attachment: Option<ChatAttachment>,
+    /// Unix timestamp in milliseconds.
     pub created_at: u64,
     pub status: MessageStatus,
+    pub failure_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSummary {
+    pub peer: EndpointId,
+    pub last_message_preview: String,
+    pub last_message_direction: MessageDirection,
+    /// Unix timestamp in milliseconds.
+    pub last_message_at: u64,
+    pub latest_local_seq: i64,
+    pub unread_count: u64,
 }
 
 pub(crate) struct MessageStore {
@@ -120,6 +158,7 @@ pub(crate) struct StoredRequest {
     pub request_id: [u8; 16],
     pub ticket_id: [u8; 16],
     pub state: String,
+    pub invitee_pal_id: crate::pal_id::PalId,
     pub invitee_profile: PalProfile,
     pub invitee_main_addr: EndpointAddr,
     pub created_at: u64,
@@ -133,6 +172,12 @@ pub(crate) struct OutgoingInvite {
     pub issuer_profile: PalProfile,
     pub created_at: u64,
     pub give_up_at: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StoredFileGrant {
+    pub grant_id: crate::offers::GrantId,
+    pub pal_id: PalId,
 }
 
 #[derive(Clone)]
@@ -183,7 +228,7 @@ impl MessageStore {
             if schema_version > SCHEMA_VERSION {
                 bail!("chat history database schema is newer than this version of Pal2Pal");
             }
-            if schema_version < SCHEMA_VERSION {
+            if schema_version < 3 {
                 connection.execute_batch(
                     "DROP TABLE IF EXISTS outgoing_invites;
                      DROP TABLE IF EXISTS meeting_requests;
@@ -191,8 +236,59 @@ impl MessageStore {
                      DROP TABLE IF EXISTS meeting_key;",
                 )?;
             }
-            connection.execute_batch(SCHEMA)?;
-            connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            if schema_version < 5 {
+                connection.execute_batch(
+                    "DROP TABLE IF EXISTS outgoing_invites;
+                     DROP TABLE IF EXISTS meeting_requests;
+                     DROP TABLE IF EXISTS meeting_tickets;",
+                )?;
+            }
+            if schema_version < 4 {
+                let transaction = connection.transaction()?;
+                let has_messages: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_messages {
+                    transaction.execute_batch(
+                        "CREATE TABLE messages_v4 (
+                             local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                             peer TEXT NOT NULL,
+                             id TEXT NOT NULL,
+                             direction TEXT NOT NULL CHECK (direction IN ('incoming', 'outgoing')),
+                             body TEXT NOT NULL,
+                             created_at INTEGER NOT NULL CHECK (created_at >= 0),
+                             status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'failed')),
+                             failure_reason TEXT,
+                             attachment BLOB,
+                             UNIQUE (peer, id)
+                         );
+                         INSERT INTO messages_v4 (peer, id, direction, body, created_at, status, attachment)
+                             SELECT peer, id, direction, body, created_at, status, NULL
+                             FROM messages ORDER BY peer, created_at, id;
+                         DROP TABLE messages;
+                         ALTER TABLE messages_v4 RENAME TO messages;",
+                    )?;
+                }
+                transaction.execute_batch(SCHEMA)?;
+                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                transaction.commit()?;
+            } else {
+                let transaction = connection.transaction()?;
+                if schema_version < 6 {
+                    transaction.execute("ALTER TABLE messages ADD COLUMN attachment BLOB", [])?;
+                }
+                if schema_version == 6 {
+                    transaction.execute(
+                        "ALTER TABLE file_grants RENAME COLUMN offer_id TO grant_id",
+                        [],
+                    )?;
+                }
+                transaction.execute_batch(SCHEMA)?;
+                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                transaction.commit()?;
+            }
             Ok(())
         })
         .await
@@ -203,10 +299,131 @@ impl MessageStore {
         Ok(std::sync::Arc::new(Self { db }))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn close(&self) -> Result<()> {
+        self.db
+            .clone()
+            .close()
+            .await
+            .context("failed to close chat history database")
+    }
+
     pub(crate) fn meeting_store(&self) -> MeetingStore {
         MeetingStore {
             db: self.db.clone(),
         }
+    }
+
+    pub(crate) async fn add_file_grant(
+        &self,
+        grant_id: crate::offers::GrantId,
+        pal_id: PalId,
+    ) -> Result<()> {
+        self.db
+            .call(move |connection| -> rusqlite::Result<()> {
+                connection.execute(
+                    "INSERT OR IGNORE INTO file_grants (grant_id, pal_id) VALUES (?1, ?2)",
+                    params![hex::encode(grant_id), pal_id.to_string()],
+                )?;
+                Ok(())
+            })
+            .await
+            .context("failed to persist file grant")
+    }
+
+    pub(crate) async fn remove_file_grant(&self, grant_id: crate::offers::GrantId) -> Result<()> {
+        self.db
+            .call(move |connection| -> rusqlite::Result<()> {
+                connection.execute(
+                    "DELETE FROM file_grants WHERE grant_id = ?1",
+                    [hex::encode(grant_id)],
+                )?;
+                Ok(())
+            })
+            .await
+            .context("failed to revoke file grant")
+    }
+
+    pub(crate) async fn file_grants(&self) -> Result<Vec<StoredFileGrant>> {
+        self.db
+            .call(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT grant_id, pal_id FROM file_grants ORDER BY grant_id, pal_id",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    let grant_id: String = row.get(0)?;
+                    let pal_id: String = row.get(1)?;
+                    Ok(StoredFileGrant {
+                        grant_id: parse_id_text(&grant_id)?,
+                        pal_id: pal_id.parse::<PalId>().map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                1,
+                                Type::Text,
+                                Box::new(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    error.to_string(),
+                                )),
+                            )
+                        })?,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .context("failed to load file grants")
+    }
+
+    pub(crate) async fn incoming_attachment(
+        &self,
+        peer: EndpointId,
+        message_id: &str,
+    ) -> Result<Option<ChatAttachment>> {
+        self.attachment_for_direction(peer, message_id, "incoming")
+            .await
+    }
+
+    pub(crate) async fn outgoing_attachment(
+        &self,
+        peer: EndpointId,
+        message_id: &str,
+    ) -> Result<Option<ChatAttachment>> {
+        self.attachment_for_direction(peer, message_id, "outgoing")
+            .await
+    }
+
+    async fn attachment_for_direction(
+        &self,
+        peer: EndpointId,
+        message_id: &str,
+        expected_direction: &'static str,
+    ) -> Result<Option<ChatAttachment>> {
+        let peer = peer.to_string();
+        let message_id = message_id.to_owned();
+        self.db
+            .call(
+                move |connection| -> rusqlite::Result<Option<ChatAttachment>> {
+                    let stored = connection
+                        .query_row(
+                            "SELECT direction, attachment FROM messages WHERE peer = ?1 AND id = ?2",
+                            params![peer, message_id],
+                            |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+                            },
+                        )
+                        .optional()?;
+                    let Some((direction, attachment)) = stored else {
+                        return Ok(None);
+                    };
+                    if direction != expected_direction {
+                        return Ok(None);
+                    }
+                    attachment
+                        .map(|bytes| decode_chat_attachment(&bytes, 1))
+                        .transpose()
+                },
+            )
+            .await
+            .context("failed to load chat attachment")
     }
 
     pub(crate) async fn insert_outgoing(
@@ -214,6 +431,17 @@ impl MessageStore {
         peer: EndpointId,
         id: [u8; 16],
         body: String,
+    ) -> Result<ChatMessage> {
+        self.insert_outgoing_with_attachment(peer, id, body, None)
+            .await
+    }
+
+    pub(crate) async fn insert_outgoing_with_attachment(
+        &self,
+        peer: EndpointId,
+        id: [u8; 16],
+        body: String,
+        attachment: Option<ChatAttachment>,
     ) -> Result<ChatMessage> {
         let peer_text = peer.to_string();
         let id = hex::encode(id);
@@ -237,13 +465,18 @@ impl MessageStore {
                 let message = ChatMessage {
                     id,
                     peer,
+                    local_seq: 0,
                     direction: MessageDirection::Outgoing,
                     body,
+                    attachment,
                     created_at: next_created_at(latest, now)?,
                     status: MessageStatus::Pending,
+                    failure_reason: None,
                 };
                 let transaction = connection.transaction()?;
                 write_message(&transaction, &message)?;
+                let mut message = message;
+                message.local_seq = transaction.last_insert_rowid();
                 transaction.commit()?;
                 Ok(message)
             })
@@ -251,11 +484,12 @@ impl MessageStore {
             .map_err(|error| anyhow!("failed to save outgoing chat message: {error}"))?)
     }
 
-    pub(crate) async fn insert_incoming(
+    pub(crate) async fn insert_incoming_with_attachment(
         &self,
         peer: EndpointId,
         id: [u8; 16],
         body: String,
+        attachment: Option<ChatAttachment>,
     ) -> Result<(ChatMessage, bool)> {
         let peer_text = peer.to_string();
         let id = hex::encode(id);
@@ -265,7 +499,7 @@ impl MessageStore {
             .call(move |connection| -> Result<(ChatMessage, bool)> {
                 if let Some(message) = connection
                     .query_row(
-                        "SELECT peer, id, direction, body, created_at, status
+                        "SELECT peer, id, direction, body, created_at, status, local_seq, failure_reason, attachment
                          FROM messages WHERE peer = ?1 AND id = ?2",
                         params![peer_text, id],
                         row_to_message,
@@ -283,13 +517,18 @@ impl MessageStore {
                 let message = ChatMessage {
                     id,
                     peer,
+                    local_seq: 0,
                     direction: MessageDirection::Incoming,
                     body,
+                    attachment,
                     created_at: next_created_at(latest, now)?,
                     status: MessageStatus::Delivered,
+                    failure_reason: None,
                 };
                 let transaction = connection.transaction()?;
                 write_message(&transaction, &message)?;
+                let mut message = message;
+                message.local_seq = transaction.last_insert_rowid();
                 transaction.commit()?;
                 Ok((message, true))
             })
@@ -318,7 +557,7 @@ impl MessageStore {
                     return Ok(None);
                 }
                 let message = transaction.query_row(
-                    "SELECT peer, id, direction, body, created_at, status
+                    "SELECT peer, id, direction, body, created_at, status, local_seq, failure_reason, attachment
                      FROM messages WHERE peer = ?1 AND id = ?2",
                     params![peer_text, id],
                     row_to_message,
@@ -330,15 +569,81 @@ impl MessageStore {
             .map_err(|error| anyhow!("failed to update chat delivery status: {error}"))?)
     }
 
+    pub(crate) async fn mark_failed(
+        &self,
+        peer: EndpointId,
+        id: &str,
+        reason: String,
+    ) -> Result<Option<ChatMessage>> {
+        let peer_text = peer.to_string();
+        let id = id.to_owned();
+        Ok(self
+            .db
+            .call(move |connection| -> Result<Option<ChatMessage>> {
+                let transaction = connection.transaction()?;
+                let changed = transaction.execute(
+                    "UPDATE messages SET status = 'failed', failure_reason = ?3
+                     WHERE peer = ?1 AND id = ?2
+                       AND direction = 'outgoing' AND status = 'pending'",
+                    params![peer_text, id, reason],
+                )?;
+                if changed == 0 {
+                    return Ok(None);
+                }
+                let message = transaction.query_row(
+                    "SELECT peer, id, direction, body, created_at, status, local_seq, failure_reason, attachment
+                     FROM messages WHERE peer = ?1 AND id = ?2",
+                    params![peer_text, id],
+                    row_to_message,
+                )?;
+                transaction.commit()?;
+                Ok(Some(message))
+            })
+            .await
+            .map_err(|error| anyhow!("failed to mark chat message as failed: {error}"))?)
+    }
+
+    pub(crate) async fn retry_failed(
+        &self,
+        peer: EndpointId,
+        id: &str,
+    ) -> Result<Option<ChatMessage>> {
+        let peer_text = peer.to_string();
+        let id = id.to_owned();
+        Ok(self
+            .db
+            .call(move |connection| -> Result<Option<ChatMessage>> {
+                let transaction = connection.transaction()?;
+                let changed = transaction.execute(
+                    "UPDATE messages SET status = 'pending', failure_reason = NULL
+                         WHERE peer = ?1 AND id = ?2 AND status = 'failed'",
+                    params![peer_text, id],
+                )?;
+                if changed == 0 {
+                    return Ok(None);
+                }
+                let message = transaction.query_row(
+                    "SELECT peer, id, direction, body, created_at, status, local_seq, failure_reason, attachment
+                     FROM messages WHERE peer = ?1 AND id = ?2",
+                    params![peer_text, id],
+                    row_to_message,
+                )?;
+                transaction.commit()?;
+                Ok(Some(message))
+            })
+            .await
+            .map_err(|error| anyhow!("failed to retry chat message: {error}"))?)
+    }
+
     pub(crate) async fn pending(&self, peer: EndpointId) -> Result<Vec<ChatMessage>> {
         let peer_text = peer.to_string();
         self.db
             .call(move |connection| {
                 let mut statement = connection.prepare(
-                    "SELECT peer, id, direction, body, created_at, status
+                    "SELECT peer, id, direction, body, created_at, status, local_seq, failure_reason, attachment
                      FROM messages
                      WHERE peer = ?1 AND direction = 'outgoing' AND status = 'pending'
-                     ORDER BY created_at, id",
+                     ORDER BY local_seq",
                 )?;
                 let rows = statement.query_map([peer_text], row_to_message)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -347,24 +652,142 @@ impl MessageStore {
             .context("failed to load pending chat messages")
     }
 
-    pub(crate) async fn history(&self, peer: EndpointId, limit: usize) -> Result<Vec<ChatMessage>> {
+    pub(crate) async fn history(
+        &self,
+        peer: EndpointId,
+        before_local_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>> {
         let limit = i64::try_from(limit).context("chat history limit is too large")?;
         let peer_text = peer.to_string();
         self.db
             .call(move |connection| {
-                let mut statement = connection.prepare(
-                    "SELECT peer, id, direction, body, created_at, status FROM (
-                         SELECT peer, id, direction, body, created_at, status
+                let sql = if before_local_seq.is_some() {
+                    "SELECT peer, id, direction, body, created_at, status, local_seq, failure_reason, attachment
+                     FROM (
+                         SELECT peer, id, direction, body, created_at, status, local_seq, failure_reason, attachment
+                         FROM messages WHERE peer = ?1 AND local_seq < ?2
+                         ORDER BY local_seq DESC LIMIT ?3
+                     ) ORDER BY local_seq"
+                } else {
+                    "SELECT peer, id, direction, body, created_at, status, local_seq, failure_reason, attachment
+                     FROM (
+                         SELECT peer, id, direction, body, created_at, status, local_seq, failure_reason, attachment
                          FROM messages WHERE peer = ?1
-                         ORDER BY created_at DESC, id DESC LIMIT ?2
-                     )
-                     ORDER BY created_at, id",
-                )?;
-                let rows = statement.query_map(params![peer_text, limit], row_to_message)?;
+                         ORDER BY local_seq DESC LIMIT ?2
+                     ) ORDER BY local_seq"
+                };
+                let mut statement = connection.prepare(sql)?;
+                let rows = if let Some(before_local_seq) = before_local_seq {
+                    statement.query_map(
+                        params![peer_text, before_local_seq, limit],
+                        row_to_message,
+                    )?
+                } else {
+                    statement.query_map(params![peer_text, limit], row_to_message)?
+                };
                 rows.collect::<rusqlite::Result<Vec<_>>>()
             })
             .await
             .context("failed to load chat history")
+    }
+
+    pub(crate) async fn summaries(
+        &self,
+        peers: Vec<EndpointId>,
+    ) -> Result<HashMap<EndpointId, ChatSummary>> {
+        Ok(self.db
+            .call(move |connection| -> Result<HashMap<EndpointId, ChatSummary>> {
+                let mut statement = connection.prepare(
+                    "WITH ranked AS (
+                         SELECT peer, body, direction, created_at, local_seq,
+                                ROW_NUMBER() OVER (PARTITION BY peer ORDER BY local_seq DESC) AS position
+                         FROM messages
+                     ),
+                     unread AS (
+                         SELECT m.peer, COUNT(*) AS unread_count
+                         FROM messages m
+                         LEFT JOIN chat_read_markers r ON r.peer = m.peer
+                         WHERE m.direction = 'incoming'
+                           AND m.local_seq > COALESCE(r.last_read_seq, 0)
+                         GROUP BY m.peer
+                     )
+                     SELECT ranked.peer, ranked.body, ranked.direction, ranked.created_at, ranked.local_seq,
+                            COALESCE(unread.unread_count, 0)
+                     FROM ranked
+                     LEFT JOIN unread ON unread.peer = ranked.peer
+                     WHERE ranked.position = 1",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    let peer_text: String = row.get(0)?;
+                    let peer = peer_text.parse::<EndpointId>().map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            Type::Text,
+                            Box::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                error.to_string(),
+                            )),
+                        )
+                    })?;
+                    Ok(ChatSummary {
+                        peer,
+                        last_message_preview: row.get(1)?,
+                        last_message_direction: match row.get::<_, String>(2)?.as_str() {
+                            "incoming" => MessageDirection::Incoming,
+                            "outgoing" => MessageDirection::Outgoing,
+                            _ => {
+                                return Err(rusqlite::Error::FromSqlConversionFailure(
+                                    2,
+                                    Type::Text,
+                                    Box::new(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "invalid message direction",
+                                    )),
+                                ));
+                            }
+                        },
+                        last_message_at: from_db_u64(row.get(3)?, 3)?,
+                        latest_local_seq: row.get(4)?,
+                        unread_count: from_db_u64(row.get(5)?, 5)?,
+                    })
+                })?;
+                let summaries: HashMap<EndpointId, ChatSummary> = rows
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|summary| (summary.peer, summary))
+                    .collect();
+                Ok(peers
+                    .into_iter()
+                    .filter_map(|peer| summaries.get(&peer).cloned().map(|value| (peer, value)))
+                    .collect())
+            })
+            .await
+            .map_err(|error| anyhow!("failed to load Pal chat summaries: {error}"))?)
+    }
+
+    pub(crate) async fn mark_read(&self, peer: EndpointId, through_local_seq: i64) -> Result<i64> {
+        let peer_text = peer.to_string();
+        self.db
+            .call(move |connection| -> Result<i64> {
+                let transaction = connection.unchecked_transaction()?;
+                let latest: i64 = transaction.query_row(
+                    "SELECT COALESCE(MAX(local_seq), 0) FROM messages WHERE peer = ?1",
+                    [&peer_text],
+                    |row| row.get(0),
+                )?;
+                let read_through = through_local_seq.clamp(0, latest);
+                transaction.execute(
+                    "INSERT INTO chat_read_markers (peer, last_read_seq) VALUES (?1, ?2)
+                     ON CONFLICT(peer) DO UPDATE SET
+                         last_read_seq = MAX(chat_read_markers.last_read_seq, excluded.last_read_seq)",
+                    params![peer_text, read_through],
+                )?;
+                transaction.commit()?;
+                Ok(read_through)
+            })
+            .await
+            .map_err(|error| anyhow!("failed to update chat read marker: {error}"))
     }
 
     pub(crate) async fn pending_peers(&self) -> Result<Vec<EndpointId>> {
@@ -539,23 +962,43 @@ impl MeetingStore {
     }
 
     pub(crate) async fn list_tickets(&self) -> Result<Vec<StoredTicket>> {
-        self.db
-            .call(|connection| {
+        let (tickets, invalid) = self
+            .db
+            .call(|connection| -> rusqlite::Result<_> {
+                let invalid = remove_invalid_meeting_tickets(connection)?
+                    .into_iter()
+                    .next();
+                if invalid.is_some() {
+                    return Ok((Vec::new(), invalid));
+                }
                 let mut statement = connection.prepare(
                     "SELECT ticket_id, secret, label, created_at, expires_at, uses_total,
                             uses_consumed, closed
                      FROM meeting_tickets ORDER BY created_at DESC, ticket_id",
                 )?;
                 let rows = statement.query_map([], row_to_ticket)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
+                Ok((rows.collect::<rusqlite::Result<Vec<_>>>()?, None))
             })
             .await
-            .context("failed to list meeting tickets")
+            .context("failed to list meeting tickets")?;
+        if let Some((ticket_id, secret_length)) = invalid {
+            bail!(
+                "failed to list meeting tickets: invalid meeting secret length: {secret_length}; removed persisted ticket {ticket_id}"
+            );
+        }
+        Ok(tickets)
     }
 
     pub(crate) async fn remove_inactive_tickets(&self, now: u64) -> Result<Vec<StoredTicket>> {
-        self.db
-            .call(move |connection| -> rusqlite::Result<Vec<StoredTicket>> {
+        let (inactive, invalid) = self
+            .db
+            .call(move |connection| -> rusqlite::Result<_> {
+                let invalid = remove_invalid_meeting_tickets(connection)?
+                    .into_iter()
+                    .next();
+                if invalid.is_some() {
+                    return Ok((Vec::new(), invalid));
+                }
                 let transaction = connection.unchecked_transaction()?;
                 let inactive = {
                     let mut statement = transaction.prepare(
@@ -578,10 +1021,16 @@ impl MeetingStore {
                     )?;
                 }
                 transaction.commit()?;
-                Ok(inactive)
+                Ok((inactive, None))
             })
             .await
-            .map_err(|error| anyhow!("failed to remove inactive meeting tickets: {error}"))
+            .map_err(|error| anyhow!("failed to remove inactive meeting tickets: {error}"))?;
+        if let Some((ticket_id, secret_length)) = invalid {
+            bail!(
+                "failed to remove inactive meeting tickets: invalid meeting secret length: {secret_length}; removed persisted ticket {ticket_id}"
+            );
+        }
+        Ok(inactive)
     }
 
     pub(crate) async fn get_request(&self, request_id: [u8; 16]) -> Result<Option<StoredRequest>> {
@@ -589,8 +1038,8 @@ impl MeetingStore {
             .call(move |connection| {
                 connection
                     .query_row(
-                        "SELECT r.request_id, r.ticket_id, r.state, r.invitee_profile,
-                                r.invitee_main_addr, r.created_at, t.label
+                        "SELECT r.request_id, r.ticket_id, r.state, r.invitee_pal_id,
+                                r.invitee_profile, r.invitee_main_addr, r.created_at, t.label
                          FROM meeting_requests r
                          JOIN meeting_tickets t ON t.ticket_id = r.ticket_id
                          WHERE r.request_id = ?1",
@@ -606,6 +1055,7 @@ impl MeetingStore {
     pub(crate) async fn insert_request(
         &self,
         request_id: [u8; 16],
+        pal_id: crate::pal_id::PalId,
         profile: PalProfile,
         main_addr: EndpointAddr,
         created_at: u64,
@@ -613,6 +1063,7 @@ impl MeetingStore {
     ) -> Result<InsertRequestResult> {
         let profile_json = serde_json::to_string(&profile)?;
         let addr_json = serde_json::to_string(&main_addr)?;
+        let pal_id = pal_id.to_string();
         Ok(self
             .db
             .call(move |connection| -> rusqlite::Result<InsertRequestResult> {
@@ -686,12 +1137,13 @@ impl MeetingStore {
 
                 transaction.execute(
                     "INSERT OR IGNORE INTO meeting_requests
-                     (request_id, ticket_id, state, invitee_profile, invitee_main_addr,
+                     (request_id, ticket_id, state, invitee_pal_id, invitee_profile, invitee_main_addr,
                       created_at, decided_at, acked)
-                     VALUES (?1, ?2, 'pending', ?3, ?4, ?5, NULL, 0)",
+                     VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, NULL, 0)",
                     params![
                         hex::encode(request_id),
                         ticket_id_text,
+                        pal_id,
                         profile_json,
                         addr_json,
                         now,
@@ -713,8 +1165,8 @@ impl MeetingStore {
         self.db
             .call(|connection| {
                 let mut statement = connection.prepare(
-                    "SELECT r.request_id, r.ticket_id, r.state, r.invitee_profile,
-                            r.invitee_main_addr, r.created_at, t.label
+                    "SELECT r.request_id, r.ticket_id, r.state, r.invitee_pal_id,
+                            r.invitee_profile, r.invitee_main_addr, r.created_at, t.label
                      FROM meeting_requests r
                      JOIN meeting_tickets t ON t.ticket_id = r.ticket_id
                      WHERE r.state = 'pending' ORDER BY r.created_at, r.request_id",
@@ -977,6 +1429,36 @@ pub(crate) enum DecisionResult {
     Unavailable,
 }
 
+fn remove_invalid_meeting_tickets(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<(String, i64)>> {
+    let invalid = {
+        let mut statement = connection.prepare(
+            "SELECT ticket_id, length(secret) FROM meeting_tickets WHERE length(secret) != 4",
+        )?;
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if invalid.is_empty() {
+        return Ok(invalid);
+    }
+
+    let transaction = connection.unchecked_transaction()?;
+    for (ticket_id, _) in &invalid {
+        transaction.execute(
+            "DELETE FROM meeting_requests WHERE ticket_id = ?1",
+            [ticket_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM meeting_tickets WHERE ticket_id = ?1",
+            [ticket_id],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(invalid)
+}
+
 fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<StoredTicket> {
     let ticket_id: String = row.get(0)?;
     let secret: Vec<u8> = row.get(1)?;
@@ -1005,20 +1487,24 @@ fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<StoredTicket> {
 fn row_to_request(row: &Row<'_>) -> rusqlite::Result<StoredRequest> {
     let request_id: String = row.get(0)?;
     let ticket_id: String = row.get(1)?;
-    let profile: String = row.get(3)?;
-    let addr: String = row.get(4)?;
+    let pal_id: String = row.get(3)?;
+    let profile: String = row.get(4)?;
+    let addr: String = row.get(5)?;
     Ok(StoredRequest {
         request_id: parse_id_text(&request_id)?,
         ticket_id: parse_id_text(&ticket_id)?,
         state: row.get(2)?,
-        invitee_profile: serde_json::from_str(&profile).map_err(|error| {
+        invitee_pal_id: pal_id.parse().map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(error))
         })?,
-        invitee_main_addr: serde_json::from_str(&addr).map_err(|error| {
+        invitee_profile: serde_json::from_str(&profile).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(error))
         })?,
-        created_at: from_db_u64(row.get(5)?, 5)?,
-        ticket_label: row.get(6)?,
+        invitee_main_addr: serde_json::from_str(&addr).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(5, Type::Text, Box::new(error))
+        })?,
+        created_at: from_db_u64(row.get(6)?, 6)?,
+        ticket_label: row.get(7)?,
     })
 }
 
@@ -1056,9 +1542,16 @@ fn write_message(transaction: &Transaction<'_>, message: &ChatMessage) -> rusqli
             error,
         )))
     })?;
+    let attachment = message
+        .attachment
+        .as_ref()
+        .map(postcard::to_allocvec)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     transaction.execute(
-        "INSERT INTO messages (peer, id, direction, body, created_at, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO messages
+         (peer, id, direction, body, created_at, status, failure_reason, attachment)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             message.peer.to_string(),
             message.id,
@@ -1066,6 +1559,8 @@ fn write_message(transaction: &Transaction<'_>, message: &ChatMessage) -> rusqli
             message.body,
             created_at,
             status_name(message.status),
+            message.failure_reason,
+            attachment,
         ],
     )?;
     transaction.execute(
@@ -1114,6 +1609,7 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<ChatMessage> {
     let status = match status_text.as_str() {
         "pending" => MessageStatus::Pending,
         "delivered" => MessageStatus::Delivered,
+        "failed" => MessageStatus::Failed,
         _ => {
             return Err(rusqlite::Error::FromSqlConversionFailure(
                 5,
@@ -1126,14 +1622,39 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<ChatMessage> {
         }
     };
 
+    let local_seq: i64 = row.get(6)?;
+    let attachment = row
+        .get::<_, Option<Vec<u8>>>(8)?
+        .map(|bytes| decode_chat_attachment(&bytes, 8))
+        .transpose()?;
     Ok(ChatMessage {
         id: row.get(1)?,
         peer,
+        local_seq,
         direction,
         body: row.get(3)?,
+        attachment,
         created_at,
         status,
+        failure_reason: row.get(7)?,
     })
+}
+
+fn decode_chat_attachment(bytes: &[u8], column: usize) -> rusqlite::Result<ChatAttachment> {
+    match postcard::from_bytes(bytes) {
+        Ok(attachment) => Ok(attachment),
+        Err(attachment_error) => postcard::from_bytes::<Offer>(bytes)
+            .map(|offer| {
+                ChatAttachment::from_offer(offer, "application/octet-stream", None, None, None)
+            })
+            .map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    Type::Blob,
+                    Box::new(attachment_error),
+                )
+            }),
+    }
 }
 
 fn direction_name(direction: MessageDirection) -> &'static str {
@@ -1145,8 +1666,9 @@ fn direction_name(direction: MessageDirection) -> &'static str {
 
 fn status_name(status: MessageStatus) -> &'static str {
     match status {
-        MessageStatus::Pending => "pending",
+        MessageStatus::Pending | MessageStatus::Sending | MessageStatus::Retrying => "pending",
         MessageStatus::Delivered => "delivered",
+        MessageStatus::Failed => "failed",
     }
 }
 
@@ -1177,6 +1699,7 @@ mod tests {
     use super::*;
     use crate::crypto::derive_storage_key;
     use iroh::SecretKey;
+    use iroh_blobs::Hash;
 
     fn test_directory() -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -1184,6 +1707,49 @@ mod tests {
             std::process::id(),
             NEXT_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[tokio::test]
+    async fn permanent_message_failure_and_retry_survive_reopen() {
+        let root = test_directory();
+        let key = derive_storage_key(&SecretKey::generate()).unwrap();
+        let peer = SecretKey::generate().public();
+        let store = MessageStore::open(root.clone(), key.clone()).await.unwrap();
+        let queued = store
+            .insert_outgoing(peer, [3; 16], "retry me".to_owned())
+            .await
+            .unwrap();
+        let failed = store
+            .mark_failed(
+                peer,
+                &queued.id,
+                "Pal rejected this conversation".to_owned(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.status, MessageStatus::Failed);
+        assert_eq!(
+            failed.failure_reason.as_deref(),
+            Some("Pal rejected this conversation")
+        );
+        store.db.clone().close().await.unwrap();
+        drop(store);
+
+        let store = MessageStore::open(root.clone(), key).await.unwrap();
+        let persisted = store.history(peer, None, 10).await.unwrap().remove(0);
+        assert_eq!(persisted.status, MessageStatus::Failed);
+        assert_eq!(
+            persisted.failure_reason.as_deref(),
+            Some("Pal rejected this conversation")
+        );
+        let retried = store.retry_failed(peer, &queued.id).await.unwrap().unwrap();
+        assert_eq!(retried.status, MessageStatus::Pending);
+        assert_eq!(retried.failure_reason, None);
+        assert_eq!(store.pending(peer).await.unwrap().len(), 1);
+        store.db.clone().close().await.unwrap();
+        drop(store);
+        fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test]
@@ -1204,14 +1770,14 @@ mod tests {
             .await
             .unwrap();
         let (incoming, inserted) = store
-            .insert_incoming(peer, [2; 16], "reply".to_owned())
+            .insert_incoming_with_attachment(peer, [2; 16], "reply".to_owned(), None)
             .await
             .unwrap();
         assert!(inserted);
         assert!(incoming.created_at > outgoing.created_at);
 
         let (duplicate, inserted) = store
-            .insert_incoming(peer, [2; 16], "different body".to_owned())
+            .insert_incoming_with_attachment(peer, [2; 16], "different body".to_owned(), None)
             .await
             .unwrap();
         assert!(!inserted);
@@ -1234,10 +1800,50 @@ mod tests {
 
         let store = MessageStore::open(root.clone(), key.clone()).await.unwrap();
         assert_eq!(store.pending(peer).await.unwrap().len(), 1);
-        let history = store.history(peer, 10).await.unwrap();
+        let history = store.history(peer, None, 10).await.unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].id, outgoing.id);
         assert_eq!(history[1].id, incoming.id);
+        assert!(history[0].local_seq < history[1].local_seq);
+        assert_eq!(
+            store
+                .history(peer, Some(incoming.local_seq), 1)
+                .await
+                .unwrap()[0]
+                .id,
+            outgoing.id
+        );
+        assert_eq!(
+            store
+                .summaries(vec![peer])
+                .await
+                .unwrap()
+                .get(&peer)
+                .unwrap()
+                .unread_count,
+            1
+        );
+        assert_eq!(
+            store
+                .summaries(vec![peer])
+                .await
+                .unwrap()
+                .get(&peer)
+                .unwrap()
+                .last_message_direction,
+            MessageDirection::Incoming
+        );
+        store.mark_read(peer, incoming.local_seq).await.unwrap();
+        assert_eq!(
+            store
+                .summaries(vec![peer])
+                .await
+                .unwrap()
+                .get(&peer)
+                .unwrap()
+                .unread_count,
+            0
+        );
 
         let delivered = store
             .mark_delivered(peer, &outgoing.id)
@@ -1251,9 +1857,96 @@ mod tests {
 
         let store = MessageStore::open(root.clone(), key).await.unwrap();
         assert!(matches!(
-            store.history(peer, 10).await.unwrap()[0].status,
+            store.history(peer, None, 10).await.unwrap()[0].status,
             MessageStatus::Delivered
         ));
+        store.db.clone().close().await.unwrap();
+        drop(store);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attachment_messages_and_pal_grants_survive_reopen() {
+        let root = test_directory();
+        let key = derive_storage_key(&SecretKey::generate()).unwrap();
+        let peer = SecretKey::generate().public();
+        let recipient = PalId::new();
+        let offer = Offer {
+            id: [4; 16],
+            hash: Hash::new(b"chat attachment"),
+            size: 15,
+            name: "attachment.txt".to_owned(),
+        };
+        let attachment = ChatAttachment::from_offer(
+            offer.clone(),
+            "image/png",
+            Some(640),
+            Some(480),
+            Some(b"RIFF\0\0\0\0WEBP".to_vec()),
+        );
+        let store = MessageStore::open(root.clone(), key.clone()).await.unwrap();
+
+        store.add_file_grant(offer.id, recipient).await.unwrap();
+        let outgoing = store
+            .insert_outgoing_with_attachment(peer, [1; 16], String::new(), Some(attachment.clone()))
+            .await
+            .unwrap();
+        let (incoming, inserted) = store
+            .insert_incoming_with_attachment(peer, [2; 16], String::new(), Some(attachment.clone()))
+            .await
+            .unwrap();
+        assert!(inserted);
+        assert_eq!(outgoing.attachment, Some(attachment.clone()));
+        assert_eq!(incoming.attachment, Some(attachment.clone()));
+        assert_eq!(
+            store.incoming_attachment(peer, &incoming.id).await.unwrap(),
+            Some(attachment.clone())
+        );
+        assert_eq!(
+            store.outgoing_attachment(peer, &outgoing.id).await.unwrap(),
+            Some(attachment.clone())
+        );
+        assert!(
+            store
+                .outgoing_attachment(peer, &incoming.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .incoming_attachment(peer, &outgoing.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .db
+            .call(|connection| -> rusqlite::Result<()> {
+                connection.execute_batch(
+                    "ALTER TABLE file_grants RENAME COLUMN grant_id TO offer_id;
+                     PRAGMA user_version = 6;",
+                )
+            })
+            .await
+            .unwrap();
+        store.db.clone().close().await.unwrap();
+        drop(store);
+
+        let store = MessageStore::open(root.clone(), key).await.unwrap();
+        assert_eq!(
+            store.history(peer, None, 10).await.unwrap()[0].attachment,
+            Some(attachment)
+        );
+        assert_eq!(
+            store.file_grants().await.unwrap(),
+            vec![StoredFileGrant {
+                grant_id: offer.id,
+                pal_id: recipient,
+            }]
+        );
+        store.remove_file_grant(offer.id).await.unwrap();
+        assert!(store.file_grants().await.unwrap().is_empty());
         store.db.clone().close().await.unwrap();
         drop(store);
         fs::remove_dir_all(root).await.unwrap();
@@ -1269,6 +1962,55 @@ mod tests {
         drop(store);
 
         assert!(MessageStore::open(root.clone(), wrong_key).await.is_err());
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn schema_v5_migration_adds_attachment_storage_without_losing_messages() {
+        let root = test_directory();
+        let key = derive_storage_key(&SecretKey::generate()).unwrap();
+        let peer = SecretKey::generate().public();
+        let store = MessageStore::open(root.clone(), key.clone()).await.unwrap();
+        store
+            .insert_outgoing(peer, [3; 16], "preserved".to_owned())
+            .await
+            .unwrap();
+        store
+            .db
+            .call(|connection| -> rusqlite::Result<()> {
+                connection.execute_batch(
+                    "ALTER TABLE messages RENAME TO messages_with_attachment;
+                     CREATE TABLE messages (
+                         local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                         peer TEXT NOT NULL,
+                         id TEXT NOT NULL,
+                         direction TEXT NOT NULL CHECK (direction IN ('incoming', 'outgoing')),
+                         body TEXT NOT NULL,
+                         created_at INTEGER NOT NULL CHECK (created_at >= 0),
+                         status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'failed')),
+                         failure_reason TEXT,
+                         UNIQUE (peer, id)
+                     );
+                     INSERT INTO messages
+                         (local_seq, peer, id, direction, body, created_at, status, failure_reason)
+                     SELECT local_seq, peer, id, direction, body, created_at, status, failure_reason
+                     FROM messages_with_attachment;
+                     DROP TABLE messages_with_attachment;
+                     PRAGMA user_version = 5;",
+                )
+            })
+            .await
+            .unwrap();
+        store.db.clone().close().await.unwrap();
+        drop(store);
+
+        let store = MessageStore::open(root.clone(), key).await.unwrap();
+        let messages = store.history(peer, None, 10).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body, "preserved");
+        assert!(messages[0].attachment.is_none());
+        store.db.clone().close().await.unwrap();
+        drop(store);
         fs::remove_dir_all(root).await.unwrap();
     }
 
@@ -1320,7 +2062,7 @@ mod tests {
         drop(store);
 
         let reopened = MessageStore::open(root.clone(), key).await.unwrap();
-        assert_eq!(reopened.history(peer, 10).await.unwrap().len(), 1);
+        assert_eq!(reopened.history(peer, None, 10).await.unwrap().len(), 1);
         let legacy_ticket_count: i64 = reopened
             .db
             .call(|connection| {
@@ -1368,6 +2110,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listing_legacy_meeting_ticket_removes_it_and_reports_error_once() {
+        let (_root, _key, messages, meeting) = test_meeting_store().await;
+        messages
+            .db
+            .call(|connection| -> rusqlite::Result<()> {
+                connection.pragma_update(None, "ignore_check_constraints", true)?;
+                connection.execute(
+                    "INSERT INTO meeting_tickets
+                     (ticket_id, secret, label, created_at, expires_at, uses_total, uses_consumed, closed)
+                     VALUES (?1, zeroblob(32), 'legacy', 1, 2, 1, 0, 0)",
+                    ["01010101010101010101010101010101"],
+                )?;
+                connection.pragma_update(None, "ignore_check_constraints", false)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let error = meeting.list_tickets().await.unwrap_err();
+        assert!(format!("{error:#}").contains("invalid meeting secret length: 32"));
+        assert!(meeting.list_tickets().await.unwrap().is_empty());
+        let remaining: i64 = messages
+            .db
+            .call(|connection| {
+                connection.query_row("SELECT count(*) FROM meeting_tickets", [], |row| row.get(0))
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
     async fn meeting_retries_are_idempotent_and_use_count_is_atomic() {
         let (root, _key, messages, store) = test_meeting_store().await;
         store
@@ -1387,7 +2161,14 @@ mod tests {
         for id in [[3; 16], [4; 16]] {
             assert!(matches!(
                 store
-                    .insert_request(id, test_profile("Invitee"), addr.clone(), 100, [2; 4])
+                    .insert_request(
+                        id,
+                        crate::pal_id::PalId::new(),
+                        test_profile("Invitee"),
+                        addr.clone(),
+                        100,
+                        [2; 4],
+                    )
                     .await
                     .unwrap(),
                 InsertRequestResult::Inserted
@@ -1395,7 +2176,14 @@ mod tests {
         }
         assert!(matches!(
             store
-                .insert_request([3; 16], test_profile("Retry"), addr.clone(), 2_000, [2; 4])
+                .insert_request(
+                    [3; 16],
+                    crate::pal_id::PalId::new(),
+                    test_profile("Retry"),
+                    addr.clone(),
+                    2_000,
+                    [2; 4],
+                )
                 .await
                 .unwrap(),
             InsertRequestResult::Exists
@@ -1442,6 +2230,7 @@ mod tests {
                 store
                     .insert_request(
                         [byte; 16],
+                        crate::pal_id::PalId::new(),
                         test_profile("Invitee"),
                         addr.clone(),
                         10,
@@ -1454,7 +2243,14 @@ mod tests {
         }
         assert!(matches!(
             store
-                .insert_request([4; 16], test_profile("Invitee"), addr, 10, [12; 4],)
+                .insert_request(
+                    [4; 16],
+                    crate::pal_id::PalId::new(),
+                    test_profile("Invitee"),
+                    addr,
+                    10,
+                    [12; 4],
+                )
                 .await
                 .unwrap(),
             InsertRequestResult::Capped
@@ -1494,6 +2290,7 @@ mod tests {
         store
             .insert_request(
                 [34; 16],
+                crate::pal_id::PalId::new(),
                 test_profile("Invitee"),
                 EndpointAddr::new(SecretKey::generate().public()),
                 10,
@@ -1539,6 +2336,7 @@ mod tests {
         store
             .insert_request(
                 [38; 16],
+                crate::pal_id::PalId::new(),
                 test_profile("Invitee"),
                 EndpointAddr::new(SecretKey::generate().public()),
                 10,

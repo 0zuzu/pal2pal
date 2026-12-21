@@ -4,15 +4,26 @@
   "version": "0.1.0",
   "identifier": "com.pal2pal.desktop",
   "build": {
-    "frontendDist": "web"
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "web/dist"
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
         "title": "Pal2Pal",
-        "width": 900,
-        "height": 650
+        "width": 1200,
+        "height": 800,
+        "minWidth": 800,
+        "minHeight": 600,
+        "backgroundColor": {
+          "red": 17,
+          "green": 19,
+          "blue": 24,
+          "alpha": 255
+        },
+        "decorations": false,
+        "resizable": true
       }
     ]
   },

@@ -22,16 +22,17 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use crate::{
     address_cache::{PalAddressBuilder, PeerAddressCache, unix_now},
     monitor::Monitor,
+    offers::ChatAttachment,
     pals::Pals,
     protocol_guard::{is_authorization_close, is_peer_authorization_rejection},
-    storage::MessageStore,
+    storage::{MessageStatus, MessageStore},
     task_supervisor::TaskSupervisor,
     wire::{self, MAX_FRAME_LEN},
 };
 
 pub use crate::storage::ChatMessage;
 
-pub const ALPN: &[u8] = b"pal2pal/chat/1";
+pub const ALPN: &[u8] = b"pal2pal/chat/3";
 
 const MAX_HISTORY_MESSAGES: usize = 1000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -50,9 +51,17 @@ pub enum ChatEvent {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 enum Frame {
-    Message { id: MessageId, body: String },
-    Ack { id: MessageId },
-    Receipt { id: MessageId },
+    Message {
+        id: MessageId,
+        body: String,
+        attachment: Option<ChatAttachment>,
+    },
+    Ack {
+        id: MessageId,
+    },
+    Receipt {
+        id: MessageId,
+    },
     SyncRequest,
 }
 
@@ -176,6 +185,32 @@ impl ChatService {
             .store
             .insert_outgoing(remote, new_message_id(), body)
             .await?;
+        self.queue_message(remote, message).await
+    }
+
+    pub async fn send_attachment(
+        self: &Arc<Self>,
+        remote: EndpointId,
+        attachment: ChatAttachment,
+    ) -> Result<ChatMessage> {
+        self.validate_peer(remote).await?;
+        let message = self
+            .store
+            .insert_outgoing_with_attachment(
+                remote,
+                new_message_id(),
+                String::new(),
+                Some(attachment),
+            )
+            .await?;
+        self.queue_message(remote, message).await
+    }
+
+    async fn queue_message(
+        self: &Arc<Self>,
+        remote: EndpointId,
+        message: ChatMessage,
+    ) -> Result<ChatMessage> {
         let _ = self.events.send(ChatEvent::NewMessage(message.clone()));
         self.monitor.log(format!(
             "chat queued message remote={remote} id={}",
@@ -186,11 +221,47 @@ impl ChatService {
         Ok(message)
     }
 
-    pub async fn history(&self, remote: EndpointId, limit: usize) -> Result<Vec<ChatMessage>> {
+    pub async fn history(
+        &self,
+        remote: EndpointId,
+        before_local_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>> {
         if !(1..=MAX_HISTORY_MESSAGES).contains(&limit) {
             bail!("message history limit must be between 1 and {MAX_HISTORY_MESSAGES}");
         }
-        self.store.history(remote, limit).await
+        self.store.history(remote, before_local_seq, limit).await
+    }
+
+    pub(crate) async fn incoming_attachment(
+        &self,
+        remote: EndpointId,
+        message_id: &str,
+    ) -> Result<Option<ChatAttachment>> {
+        self.store.incoming_attachment(remote, message_id).await
+    }
+
+    pub(crate) async fn outgoing_attachment(
+        &self,
+        remote: EndpointId,
+        message_id: &str,
+    ) -> Result<Option<ChatAttachment>> {
+        self.store.outgoing_attachment(remote, message_id).await
+    }
+
+    pub async fn retry_message(self: &Arc<Self>, remote: EndpointId, id: &str) -> Result<()> {
+        self.validate_peer(remote).await?;
+        let message = self
+            .store
+            .retry_failed(remote, id)
+            .await?
+            .ok_or_else(|| anyhow!("chat message is not in a failed state"))?;
+        self.clear_authorization_denial(remote);
+        self.cancel_worker(remote);
+        let _ = self.events.send(ChatEvent::StatusChanged(message));
+        self.ensure_worker(remote);
+        self.outbox_waker(remote).notify_one();
+        Ok(())
     }
 
     pub(crate) async fn resume_pending(self: &Arc<Self>, peers: Vec<EndpointId>) {
@@ -350,8 +421,27 @@ impl ChatService {
                         "chat connection closed remote={remote} reason={reason}"
                     ));
                     if is_authorization_close(&reason) {
+                        if let Err(error) = self
+                            .fail_pending(
+                                remote,
+                                format!("Pal rejected this conversation: {reason}"),
+                            )
+                            .await
+                        {
+                            self.monitor.log(format!(
+                                "failed to persist chat failures remote={remote} error={error:#}"
+                            ));
+                        }
                         self.mark_authorization_denied(remote, &reason);
                         return;
+                    }
+                    if let Err(error) = self
+                        .emit_pending_state(remote, MessageStatus::Retrying)
+                        .await
+                    {
+                        self.monitor.log(format!(
+                            "failed to update pending chat status remote={remote} error={error:#}"
+                        ));
                     }
                     if connected_at.elapsed() >= RECONNECT_STABLE {
                         retry_index = 0;
@@ -362,8 +452,27 @@ impl ChatService {
                     self.monitor
                         .log(format!("chat dial failed remote={remote} error={error:#}"));
                     if is_peer_authorization_rejection(&error) {
+                        if let Err(failure_error) = self
+                            .fail_pending(
+                                remote,
+                                format!("Pal rejected this conversation: {error:#}"),
+                            )
+                            .await
+                        {
+                            self.monitor.log(format!(
+                                "failed to persist chat failures remote={remote} error={failure_error:#}"
+                            ));
+                        }
                         self.mark_authorization_denied(remote, &error);
                         return;
+                    }
+                    if let Err(status_error) = self
+                        .emit_pending_state(remote, MessageStatus::Retrying)
+                        .await
+                    {
+                        self.monitor.log(format!(
+                            "failed to update pending chat status remote={remote} error={status_error:#}"
+                        ));
                     }
                     next_reconnect_delay(&mut retry_index)
                 }
@@ -598,11 +707,15 @@ impl ChatService {
             if session.in_flight.contains(&id) {
                 continue;
             }
+            let mut sending = message.clone();
+            sending.status = MessageStatus::Sending;
+            let _ = self.events.send(ChatEvent::StatusChanged(sending));
             send_frame(
                 &mut session.send,
                 &Frame::Message {
                     id,
                     body: message.body,
+                    attachment: message.attachment,
                 },
             )
             .await?;
@@ -615,6 +728,27 @@ impl ChatService {
         Ok(())
     }
 
+    async fn emit_pending_state(&self, remote: EndpointId, status: MessageStatus) -> Result<()> {
+        for mut message in self.store.pending(remote).await? {
+            message.status = status;
+            let _ = self.events.send(ChatEvent::StatusChanged(message));
+        }
+        Ok(())
+    }
+
+    async fn fail_pending(&self, remote: EndpointId, reason: String) -> Result<()> {
+        for message in self.store.pending(remote).await? {
+            if let Some(failed) = self
+                .store
+                .mark_failed(remote, &message.id, reason.clone())
+                .await?
+            {
+                let _ = self.events.send(ChatEvent::StatusChanged(failed));
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_frame(
         self: &Arc<Self>,
         remote: EndpointId,
@@ -622,8 +756,18 @@ impl ChatService {
         session: &mut Session,
     ) -> Result<()> {
         match frame {
-            Frame::Message { id, body } => {
-                let (message, inserted) = self.store.insert_incoming(remote, id, body).await?;
+            Frame::Message {
+                id,
+                body,
+                attachment,
+            } => {
+                if let Some(attachment) = &attachment {
+                    attachment.validate()?;
+                }
+                let (message, inserted) = self
+                    .store
+                    .insert_incoming_with_attachment(remote, id, body, attachment)
+                    .await?;
                 if inserted {
                     let _ = self.events.send(ChatEvent::NewMessage(message));
                     send_frame(&mut session.send, &Frame::Receipt { id }).await?;
@@ -755,13 +899,33 @@ fn decode_message_id(encoded: &str) -> Result<MessageId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::offers::Offer;
+    use iroh_blobs::Hash;
 
     #[test]
     fn postcard_frames_round_trip_all_variants() {
+        let attachment = ChatAttachment::from_offer(
+            Offer {
+                id: [8; 16],
+                hash: Hash::new(b"chat attachment"),
+                size: 15,
+                name: "attachment.txt".to_owned(),
+            },
+            "text/plain",
+            None,
+            None,
+            None,
+        );
         let frames = [
             Frame::Message {
                 id: [7; 16],
                 body: "hello".to_owned(),
+                attachment: None,
+            },
+            Frame::Message {
+                id: [8; 16],
+                body: String::new(),
+                attachment: Some(attachment),
             },
             Frame::Ack { id: [7; 16] },
             Frame::Receipt { id: [7; 16] },

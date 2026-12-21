@@ -21,6 +21,7 @@ use tokio::{
 
 use crate::{
     monitor::Monitor,
+    pal_id::PalId,
     pals::{PalDirectory, PalProfile},
     protocol_guard::{ProtocolGuard, ProtocolGuardControl},
     storage::{
@@ -31,7 +32,7 @@ use crate::{
     wire,
 };
 
-pub const MEETING_ALPN: &[u8] = b"pal2pal/meeting/3";
+pub const MEETING_ALPN: &[u8] = b"pal2pal/meeting/4";
 
 const ENDPOINT_ID_TICKET_LEN: usize = 43;
 const TICKET_SECRET_LEN: usize = 4;
@@ -43,7 +44,7 @@ const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBMIT_WAIT: Duration = Duration::from_secs(9);
 const SUBMIT_READ_TIMEOUT: Duration = Duration::from_secs(24);
-const SUBMIT_SIGNATURE_DOMAIN: &[u8] = b"pal2pal/meeting/submit-v2";
+const IDENTITY_SIGNATURE_DOMAIN: &[u8] = b"pal2pal/meeting/pal-identity-v1";
 const AUTH_FAILURE_LIMIT: u32 = 60;
 const AUTH_FAILURE_LOCKOUT: Duration = Duration::from_secs(60);
 const OUTGOING_TTL: u64 = 25 * 60 * 60;
@@ -174,9 +175,7 @@ enum Request {
     Submit {
         secret: [u8; 4],
         request_id: [u8; 16],
-        profile: PalProfile,
-        main_addr: EndpointAddr,
-        signature: Signature,
+        identity: SignedPalIdentity,
     },
     Ack {
         secret: [u8; 4],
@@ -186,12 +185,20 @@ enum Request {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 enum Response {
-    Invite { profile: PalProfile },
+    Invite { identity: SignedPalIdentity },
     Pending,
-    Accepted { main_addr: EndpointAddr },
+    Accepted { identity: SignedPalIdentity },
     Declined,
     Ok,
     Rejected,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct SignedPalIdentity {
+    pal_id: PalId,
+    profile: PalProfile,
+    main_addr: EndpointAddr,
+    signature: Signature,
 }
 
 #[derive(Clone)]
@@ -217,6 +224,7 @@ type OutgoingTasks = HashMap<[u8; 16], (EndpointId, watch::Sender<bool>)>;
 struct MeetingInner {
     store: MeetingStore,
     local_secret_key: SecretKey,
+    local_pal_id: PalId,
     main_endpoint: Endpoint,
     local_profile: PalProfile,
     pal_directory: PalDirectory,
@@ -243,6 +251,7 @@ pub struct MeetingService {
 pub(crate) struct MeetingDependencies {
     pub(crate) store: MeetingStore,
     pub(crate) local_secret_key: SecretKey,
+    pub(crate) local_pal_id: PalId,
     pub(crate) main_endpoint: Endpoint,
     pub(crate) local_profile: PalProfile,
     pub(crate) pal_directory: PalDirectory,
@@ -255,6 +264,7 @@ impl MeetingService {
         let MeetingDependencies {
             store,
             local_secret_key,
+            local_pal_id,
             main_endpoint,
             local_profile,
             pal_directory,
@@ -269,6 +279,7 @@ impl MeetingService {
         let inner = Arc::new(MeetingInner {
             store,
             local_secret_key,
+            local_pal_id,
             main_endpoint,
             local_profile,
             pal_directory,
@@ -444,18 +455,26 @@ impl MeetingService {
             .collect())
     }
 
-    pub async fn accept(&self, request_id: &str) -> Result<()> {
+    pub async fn accept(&self, request_id: &str) -> Result<Option<PalId>> {
         let id = parse_id(request_id)?;
         let outcome = {
             let _decision_lock = self.inner.decision_lock.lock().await;
             accept_locked(&self.inner, id).await
         };
         let reconcile_result = reconcile(&self.inner).await;
-        match outcome? {
-            AcceptOutcome::Accepted { profile, addr } => {
-                self.inner.pal_directory.add_pal(profile, addr).await?;
+        let accepted_pal = match outcome? {
+            AcceptOutcome::Accepted {
+                pal_id,
+                profile,
+                addr,
+            } => {
+                self.inner
+                    .pal_directory
+                    .add_pal(pal_id, profile, addr)
+                    .await?;
+                Some(pal_id)
             }
-            AcceptOutcome::AlreadyAccepted => {}
+            AcceptOutcome::AlreadyAccepted => None,
             AcceptOutcome::Expired => {
                 reconcile_result?;
                 bail!("meeting request has expired");
@@ -464,8 +483,8 @@ impl MeetingService {
                 reconcile_result?;
                 bail!("meeting ticket has no uses remaining");
             }
-        }
-        reconcile_result
+        };
+        reconcile_result.map(|()| accepted_pal)
     }
 
     pub async fn decline(&self, request_id: &str) -> Result<()> {
@@ -489,6 +508,7 @@ impl MeetingService {
             bail!("meeting service is shutting down");
         }
         let mut shutdown = self.inner.shutdown.subscribe();
+        let secret: [u8; 4] = ticket.secret.as_bytes().try_into()?;
         let endpoint = tokio::select! {
             _ = shutdown.changed() => bail!("meeting service is shutting down"),
             result = create_dialer_endpoint(self.inner.shutdown.subscribe(), None) => result?,
@@ -509,7 +529,7 @@ impl MeetingService {
                 send_frame(
                     &mut send,
                     &Request::Open {
-                        secret: ticket.secret.as_bytes().try_into()?,
+                        secret,
                         request_id,
                     },
                 )
@@ -517,9 +537,9 @@ impl MeetingService {
                 send.finish()?;
                 let response = receive_frame(&mut receive).await?;
                 match response {
-                    Response::Invite { profile } => {
-                        profile.validate()?;
-                        Ok(profile)
+                    Response::Invite { identity } => {
+                        verify_identity(&identity, secret, request_id)?;
+                        Ok(identity.profile)
                     }
                     Response::Rejected => bail!("meeting invite was rejected"),
                     _ => bail!("unexpected response to meeting invite"),
@@ -635,6 +655,7 @@ impl MeetingService {
 
 enum AcceptOutcome {
     Accepted {
+        pal_id: PalId,
         profile: PalProfile,
         addr: EndpointAddr,
     },
@@ -675,6 +696,7 @@ async fn accept_locked(inner: &Arc<MeetingInner>, request_id: [u8; 16]) -> Resul
         DecisionResult::Decided | DecisionResult::AlreadyDecided => {
             inner.request_changed.notify_waiters();
             Ok(AcceptOutcome::Accepted {
+                pal_id: request.invitee_pal_id,
                 profile: request.invitee_profile,
                 addr: request.invitee_main_addr,
             })
@@ -727,13 +749,13 @@ async fn handle_connection(inner: &Arc<MeetingInner>, connection: &Connection) -
     let (mut send, mut receive) = connection.accept_bi().await?;
     let request = receive_frame(&mut receive).await?;
     let response = match request {
-        Request::Open { secret, .. } => {
+        Request::Open { secret, request_id } => {
             if let Some(ticket) = authenticated_ticket(inner, secret).await? {
                 if !ticket.is_openable(unix_now()?) {
                     Response::Rejected
                 } else {
                     Response::Invite {
-                        profile: inner.local_profile.clone(),
+                        identity: signed_identity(inner, secret, request_id)?,
                     }
                 }
             } else {
@@ -743,10 +765,8 @@ async fn handle_connection(inner: &Arc<MeetingInner>, connection: &Connection) -
         Request::Submit {
             secret,
             request_id,
-            profile,
-            main_addr,
-            signature,
-        } => submit_request(inner, secret, request_id, profile, main_addr, signature).await?,
+            identity,
+        } => submit_request(inner, secret, request_id, identity).await?,
         Request::Ack { secret, request_id } => {
             if let Some(ticket) = authenticated_ticket(inner, secret).await? {
                 if inner
@@ -775,18 +795,22 @@ async fn submit_request(
     inner: &Arc<MeetingInner>,
     secret: [u8; 4],
     request_id: [u8; 16],
-    profile: PalProfile,
-    main_addr: EndpointAddr,
-    signature: Signature,
+    identity: SignedPalIdentity,
 ) -> Result<Response> {
+    if verify_identity(&identity, secret, request_id).is_err() {
+        return Ok(Response::Rejected);
+    }
     if let Some(existing) = inner.store.get_request(request_id).await? {
         let Some(ticket) = authenticated_ticket(inner, secret).await? else {
             return Ok(Response::Rejected);
         };
-        if existing.ticket_id != ticket.ticket_id {
+        if existing.ticket_id != ticket.ticket_id
+            || existing.invitee_pal_id != identity.pal_id
+            || existing.invitee_main_addr.id != identity.main_addr.id
+        {
             return Ok(Response::Rejected);
         }
-        return wait_for_decision(inner, existing).await;
+        return wait_for_decision(inner, existing, secret).await;
     }
 
     let Some(ticket) = authenticated_ticket(inner, secret).await? else {
@@ -796,15 +820,17 @@ async fn submit_request(
         return Ok(Response::Rejected);
     }
     let ticket_id = ticket.ticket_id;
-    let message = submit_signature_message(secret, request_id);
-    if main_addr.id.verify(&message, &signature).is_err() {
-        return Ok(Response::Rejected);
-    }
-    profile.validate()?;
     let now = unix_now()?;
     match inner
         .store
-        .insert_request(request_id, profile.clone(), main_addr, now, secret)
+        .insert_request(
+            request_id,
+            identity.pal_id,
+            identity.profile.clone(),
+            identity.main_addr.clone(),
+            now,
+            secret,
+        )
         .await?
     {
         InsertRequestResult::Rejected | InsertRequestResult::Capped => {
@@ -815,7 +841,7 @@ async fn submit_request(
                 request_id: hex::encode(request_id),
                 ticket_id: hex::encode(ticket_id),
                 ticket_label: ticket.label,
-                invitee_profile: profile,
+                invitee_profile: identity.profile,
             };
             let _ = inner.events.send(event);
         }
@@ -826,10 +852,14 @@ async fn submit_request(
         .get_request(request_id)
         .await?
         .ok_or_else(|| anyhow!("meeting request disappeared after insertion"))?;
-    wait_for_decision(inner, request).await
+    wait_for_decision(inner, request, secret).await
 }
 
-async fn wait_for_decision(inner: &Arc<MeetingInner>, request: StoredRequest) -> Result<Response> {
+async fn wait_for_decision(
+    inner: &Arc<MeetingInner>,
+    request: StoredRequest,
+    secret: [u8; 4],
+) -> Result<Response> {
     let request_id = request.request_id;
     let deadline = tokio::time::Instant::now() + SUBMIT_WAIT;
     loop {
@@ -842,7 +872,7 @@ async fn wait_for_decision(inner: &Arc<MeetingInner>, request: StoredRequest) ->
             .await?
             .ok_or_else(|| anyhow!("meeting request disappeared"))?;
         if latest.state != "pending" {
-            return Ok(decision_response(inner, latest));
+            return decision_response(inner, latest, secret);
         }
         if tokio::time::timeout_at(deadline, &mut notified)
             .await
@@ -853,13 +883,17 @@ async fn wait_for_decision(inner: &Arc<MeetingInner>, request: StoredRequest) ->
     }
 }
 
-fn decision_response(inner: &MeetingInner, request: StoredRequest) -> Response {
+fn decision_response(
+    inner: &MeetingInner,
+    request: StoredRequest,
+    secret: [u8; 4],
+) -> Result<Response> {
     match request.state.as_str() {
-        "accepted" => Response::Accepted {
-            main_addr: inner.main_endpoint.addr(),
-        },
-        "declined" => Response::Declined,
-        _ => Response::Pending,
+        "accepted" => Ok(Response::Accepted {
+            identity: signed_identity(inner, secret, request.request_id)?,
+        }),
+        "declined" => Ok(Response::Declined),
+        _ => Ok(Response::Pending),
     }
 }
 
@@ -1255,10 +1289,10 @@ async fn run_outgoing(
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
-            Ok(Response::Accepted { main_addr }) => {
+            Ok(Response::Accepted { identity }) => {
                 match inner
                     .pal_directory
-                    .add_pal(invite.issuer_profile.clone(), main_addr)
+                    .add_pal(identity.pal_id, identity.profile, identity.main_addr)
                     .await
                 {
                     Ok(_) => {
@@ -1312,11 +1346,8 @@ async fn submit_once(
     request_id: [u8; 16],
 ) -> Result<Response> {
     let addr = EndpointAddr::new(ticket.endpoint_id);
-    let main_addr = inner.main_endpoint.addr();
     let secret: [u8; 4] = ticket.secret.as_bytes().try_into()?;
-    let signature = inner
-        .local_secret_key
-        .sign(&submit_signature_message(secret, request_id));
+    let identity = signed_identity(inner, secret, request_id)?;
     let connection = timeout(
         OUTGOING_CONNECT_TIMEOUT,
         endpoint.connect(addr, MEETING_ALPN),
@@ -1331,14 +1362,17 @@ async fn submit_once(
             &Request::Submit {
                 secret,
                 request_id,
-                profile: inner.local_profile.clone(),
-                main_addr,
-                signature,
+                identity,
             },
         )
         .await?;
         send.finish()?;
-        receive_frame_with_timeout(&mut receive, SUBMIT_READ_TIMEOUT).await
+        let response =
+            receive_frame_with_timeout::<Response>(&mut receive, SUBMIT_READ_TIMEOUT).await?;
+        if let Response::Accepted { identity } = &response {
+            verify_identity(identity, secret, request_id)?;
+        }
+        Ok(response)
     }
     .await;
     connection.close(CLOSE_CODE_NORMAL.into(), b"meeting request complete");
@@ -1436,12 +1470,113 @@ async fn receive_frame_with_timeout<T: for<'de> Deserialize<'de>>(
     .map_err(|_| anyhow!("meeting protocol read timed out"))?
 }
 
-fn submit_signature_message(secret: [u8; 4], request_id: [u8; 16]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(SUBMIT_SIGNATURE_DOMAIN.len() + 20);
-    message.extend_from_slice(SUBMIT_SIGNATURE_DOMAIN);
+fn signed_identity(
+    inner: &MeetingInner,
+    secret: [u8; 4],
+    request_id: [u8; 16],
+) -> Result<SignedPalIdentity> {
+    let pal_id = inner.local_pal_id;
+    let profile = inner.local_profile.clone();
+    let main_addr = inner.main_endpoint.addr();
+    let message = identity_signature_message(secret, request_id, pal_id, &profile, &main_addr)?;
+    Ok(SignedPalIdentity {
+        pal_id,
+        profile,
+        main_addr,
+        signature: inner.local_secret_key.sign(&message),
+    })
+}
+
+fn verify_identity(
+    identity: &SignedPalIdentity,
+    secret: [u8; 4],
+    request_id: [u8; 16],
+) -> Result<()> {
+    identity.profile.validate()?;
+    let message = identity_signature_message(
+        secret,
+        request_id,
+        identity.pal_id,
+        &identity.profile,
+        &identity.main_addr,
+    )?;
+    identity
+        .main_addr
+        .id
+        .verify(&message, &identity.signature)
+        .context("meeting Pal identity signature is invalid")
+}
+
+fn identity_signature_message(
+    secret: [u8; 4],
+    request_id: [u8; 16],
+    pal_id: PalId,
+    profile: &PalProfile,
+    main_addr: &EndpointAddr,
+) -> Result<Vec<u8>> {
+    let encoded = postcard::to_allocvec(&(pal_id, profile, main_addr))
+        .context("failed to encode meeting Pal identity")?;
+    let mut message = Vec::with_capacity(IDENTITY_SIGNATURE_DOMAIN.len() + 20 + encoded.len());
+    message.extend_from_slice(IDENTITY_SIGNATURE_DOMAIN);
     message.extend_from_slice(&secret);
     message.extend_from_slice(&request_id);
-    message
+    message.extend_from_slice(&encoded);
+    Ok(message)
+}
+
+fn generate_secret() -> [u8; 4] {
+    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut secret = [0; 4];
+    let mut filled = 0;
+    let mut random = [0; 8];
+    let mut rng = rand::rng();
+    while filled < secret.len() {
+        rng.fill_bytes(&mut random);
+        for byte in random {
+            if byte < 248 {
+                secret[filled] = ALPHABET[(byte % ALPHABET.len() as u8) as usize];
+                filled += 1;
+                if filled == secret.len() {
+                    break;
+                }
+            }
+        }
+    }
+    secret
+}
+
+fn encode_base36(mut value: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut encoded = Vec::new();
+    loop {
+        encoded.push(DIGITS[(value % 36) as usize] as char);
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    encoded.into_iter().rev().collect()
+}
+
+fn decode_base36(encoded: &str) -> Result<u64> {
+    if encoded.is_empty()
+        || !encoded
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'z').contains(&byte))
+    {
+        bail!("invalid meeting ticket expiration");
+    }
+    encoded.bytes().try_fold(0u64, |value, byte| {
+        let digit = match byte {
+            b'0'..=b'9' => u64::from(byte - b'0'),
+            b'a'..=b'z' => u64::from(byte - b'a' + 10),
+            _ => unreachable!(),
+        };
+        value
+            .checked_mul(36)
+            .and_then(|value| value.checked_add(digit))
+            .ok_or_else(|| anyhow!("meeting ticket expiration overflow"))
+    })
 }
 
 fn generate_secret() -> [u8; 4] {
@@ -1544,6 +1679,7 @@ mod tests {
     async fn test_inner() -> (Arc<MeetingInner>, PathBuf) {
         let root = test_paths();
         let main_secret_key = SecretKey::generate();
+        let local_pal_id = PalId::new();
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(main_secret_key.clone())
             .clear_ip_transports()
@@ -1560,7 +1696,13 @@ mod tests {
             PeerAddressCache::open(root.join("addresses.json")).unwrap(),
         ));
         let local_endpoint_id = main_secret_key.public();
-        let pal_directory = PalDirectory::new(local_endpoint_id, pals, cache, Arc::new(|_| Ok(())));
+        let pal_directory = PalDirectory::new(
+            local_pal_id,
+            local_endpoint_id,
+            pals,
+            cache,
+            Arc::new(|_| Ok(())),
+        );
         let task_supervisor = Arc::new(TaskSupervisor::new());
         let (shutdown, _) = watch::channel(false);
         let (events, _) = broadcast::channel(16);
@@ -1568,6 +1710,7 @@ mod tests {
             Arc::new(MeetingInner {
                 store: MeetingStore::open_in_memory().await.unwrap(),
                 local_secret_key: main_secret_key,
+                local_pal_id,
                 main_endpoint: endpoint,
                 local_profile: profile,
                 pal_directory,
@@ -1601,6 +1744,25 @@ mod tests {
             uses_consumed: 0,
             closed: false,
         }
+    }
+
+    fn test_signed_identity(
+        secret_key: &SecretKey,
+        pal_id: PalId,
+        profile: PalProfile,
+        main_addr: EndpointAddr,
+        secret: [u8; 4],
+        request_id: [u8; 16],
+    ) -> Result<SignedPalIdentity> {
+        let signature = secret_key.sign(&identity_signature_message(
+            secret, request_id, pal_id, &profile, &main_addr,
+        )?);
+        Ok(SignedPalIdentity {
+            pal_id,
+            profile,
+            main_addr,
+            signature,
+        })
     }
 
     async fn wait_until_request_is_registered(inner: &MeetingInner, id: [u8; 16]) {
@@ -1729,25 +1891,32 @@ mod tests {
         let secret_key = SecretKey::generate();
         let secret = *b"Ab12";
         let request_id = [10; 16];
-        let signature = secret_key.sign(&submit_signature_message(secret, request_id));
+        let pal_id = PalId::new();
+        let profile = PalProfile {
+            display_name: "Invitee".to_owned(),
+            about_me: String::new(),
+            created_at: 1,
+        };
+        let main_addr = EndpointAddr::new(secret_key.public());
+        let signature = secret_key.sign(
+            &identity_signature_message(secret, request_id, pal_id, &profile, &main_addr).unwrap(),
+        );
         let request = Request::Submit {
             secret,
             request_id,
-            profile: PalProfile {
-                display_name: "Invitee".to_owned(),
-                about_me: String::new(),
-                created_at: 1,
+            identity: SignedPalIdentity {
+                pal_id,
+                profile,
+                main_addr,
+                signature,
             },
-            main_addr: EndpointAddr::new(secret_key.public()),
-            signature,
         };
         let encoded = postcard::to_allocvec(&request).unwrap();
         let decoded: Request = postcard::from_bytes(&encoded).unwrap();
         let Request::Submit {
             secret: decoded_secret,
             request_id: decoded_request_id,
-            main_addr,
-            signature,
+            identity,
             ..
         } = decoded
         else {
@@ -1755,18 +1924,11 @@ mod tests {
         };
         assert_eq!(decoded_secret, secret);
         assert_eq!(decoded_request_id, request_id);
-        assert!(
-            main_addr
-                .id
-                .verify(&submit_signature_message(secret, request_id), &signature)
-                .is_ok()
-        );
-        assert!(
-            main_addr
-                .id
-                .verify(&submit_signature_message(*b"Ab13", request_id), &signature)
-                .is_err()
-        );
+        verify_identity(&identity, secret, request_id).unwrap();
+        assert!(verify_identity(&identity, *b"Ab13", request_id).is_err());
+        let mut modified = identity.clone();
+        modified.pal_id = PalId::new();
+        assert!(verify_identity(&modified, secret, request_id).is_err());
     }
 
     #[test]
@@ -1848,20 +2010,22 @@ mod tests {
 
         let claimed_key = SecretKey::generate();
         let other_key = SecretKey::generate();
-        let response = submit_request(
-            &inner,
-            [43; 4],
-            request_id,
+        let claimed_identity = test_signed_identity(
+            &other_key,
+            PalId::new(),
             PalProfile {
                 display_name: "Claimed profile".to_owned(),
                 about_me: String::new(),
                 created_at: now,
             },
             EndpointAddr::new(claimed_key.public()),
-            other_key.sign(&submit_signature_message([43; 4], request_id)),
+            [43; 4],
+            request_id,
         )
-        .await
         .unwrap();
+        let response = submit_request(&inner, [43; 4], request_id, claimed_identity)
+            .await
+            .unwrap();
 
         assert!(matches!(response, Response::Rejected));
         assert!(inner.store.get_request(request_id).await.unwrap().is_none());
@@ -1924,18 +2088,23 @@ mod tests {
 
             let connection = client.connect(server.addr(), MEETING_ALPN).await.unwrap();
             let (mut send, mut receive) = connection.open_bi().await.unwrap();
+            let request_id = [3; 16];
             send_frame(
                 &mut send,
                 &Request::Open {
                     secret: ticket_secret,
-                    request_id: [3; 16],
+                    request_id,
                 },
             )
             .await
             .unwrap();
             send.finish().unwrap();
             let response: Response = receive_frame(&mut receive).await.unwrap();
-            assert!(matches!(response, Response::Invite { .. }));
+            let Response::Invite { identity } = response else {
+                panic!("expected an invite identity");
+            };
+            verify_identity(&identity, ticket_secret, request_id).unwrap();
+            assert_eq!(identity.pal_id, inner.local_pal_id);
             connection.close(CLOSE_CODE_NORMAL.into(), b"test complete");
         }
         .await;
@@ -1959,6 +2128,7 @@ mod tests {
             created_at: now,
         };
         let invitee_secret_key = SecretKey::generate();
+        let invitee_pal_id = PalId::new();
         let addr = EndpointAddr::new(invitee_secret_key.public());
 
         for (ticket_id, request_id, accept, ticket_secret) in [
@@ -1971,20 +2141,17 @@ mod tests {
                 .await
                 .unwrap();
             let request_inner = inner.clone();
-            let request_profile = profile.clone();
-            let request_addr = addr.clone();
-            let request_signature =
-                invitee_secret_key.sign(&submit_signature_message(ticket_secret, request_id));
+            let request_identity = test_signed_identity(
+                &invitee_secret_key,
+                invitee_pal_id,
+                profile.clone(),
+                addr.clone(),
+                ticket_secret,
+                request_id,
+            )
+            .unwrap();
             let mut request = tokio::spawn(async move {
-                submit_request(
-                    &request_inner,
-                    ticket_secret,
-                    request_id,
-                    request_profile,
-                    request_addr,
-                    request_signature,
-                )
-                .await
+                submit_request(&request_inner, ticket_secret, request_id, request_identity).await
             });
             wait_until_request_is_registered(&inner, request_id).await;
             assert!(
@@ -2009,26 +2176,32 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert!(matches!(
-                (accept, response),
-                (true, Response::Accepted { .. }) | (false, Response::Declined)
-            ));
-
-            if accept {
-                assert!(matches!(
-                    submit_request(
-                        &inner,
-                        ticket_secret,
-                        request_id,
-                        profile.clone(),
-                        addr.clone(),
-                        invitee_secret_key
-                            .sign(&submit_signature_message(ticket_secret, request_id)),
-                    )
-                    .await
-                    .unwrap(),
-                    Response::Accepted { .. }
-                ));
+            match (accept, response) {
+                (true, Response::Accepted { identity }) => {
+                    verify_identity(&identity, ticket_secret, request_id).unwrap();
+                    assert_eq!(identity.pal_id, inner.local_pal_id);
+                    assert!(matches!(
+                        submit_request(
+                            &inner,
+                            ticket_secret,
+                            request_id,
+                            test_signed_identity(
+                                &invitee_secret_key,
+                                invitee_pal_id,
+                                profile.clone(),
+                                addr.clone(),
+                                ticket_secret,
+                                request_id,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap(),
+                        Response::Accepted { .. }
+                    ));
+                }
+                (false, Response::Declined) => {}
+                _ => panic!("unexpected meeting response"),
             }
         }
         inner.main_endpoint.close().await;

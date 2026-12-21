@@ -14,6 +14,7 @@ iroh-blobs = { version = "0.105.0", features = ["fs-store"] }
 iroh-mdns-address-lookup = "0.6.1"
 iroh-ping = "1.0.0"
 iroh-tickets = "1.0.0"
+image = { version = "0.25.8", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 # Enables the workspace's SQLite3MC-backed libsqlite3-sys patch.
 libsqlite3-sys = { version = "0.40.0", features = ["bundled-sqlite3mc"] }
 n0-future = "0.3.2"

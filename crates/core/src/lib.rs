@@ -7,9 +7,11 @@ pub mod config;
 pub mod crypto;
 pub mod identity;
 mod instance;
+pub(crate) mod media;
 pub mod meeting;
 pub mod monitor;
 pub mod offers;
+pub mod pal_id;
 pub mod pals;
 mod protocol_guard;
 pub mod storage;
@@ -17,4 +19,5 @@ mod task_supervisor;
 pub mod transfer;
 mod wire;
 
-pub use app::Core;
+pub use app::{Core, CoreEventReceivers, LocalSession};
+pub use pal_id::PalId;

@@ -7,8 +7,9 @@ use iroh::{Endpoint, EndpointId};
 use pal2pal_core::{
     address_cache::{PalAddressBuilder, PeerAddressCache, unix_now},
     bench, identity,
+    pal_id::PalId,
     pals::Pals,
-    transfer::{self, DownloadState, OfferTicket},
+    transfer::{self, DownloadState},
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::RwLock;
@@ -24,12 +25,11 @@ fn print_help() {
     println!("  message <endpoint-id>  Start or reconnect a conversation");
     println!("  send <endpoint-id> <message>  Queue a direct message");
     println!("  history <endpoint-id> [count]  Show recent messages (default: 50)");
-    println!("  share <path>    Offer a file to your Pals (prints a ticket)");
+    println!("  pals            List stable Pal IDs");
+    println!("  share <pal-id> <path>  Send a file attachment in that Pal's chat");
     println!("  offers          List the files you are sharing");
     println!("  unshare <offer-id>  Stop sharing a file");
-    println!(
-        "  get <ticket> [folder-or-path]  Download a file a Pal offered (default: your Downloads folder)"
-    );
+    println!("  get <pal-id> <message-id> [folder]  Download an incoming chat attachment");
     println!("  transfers       Show your downloads and their progress");
     println!("  bench <endpoint-id> [MiB]  Measure raw QUIC transfer speed");
     println!("  monitor         Open a separate console for connection monitoring");
@@ -263,7 +263,7 @@ pub async fn run() -> Result<()> {
                         continue;
                     }
                 };
-                match chat.history(remote, limit).await {
+                match chat.history(remote, None, limit).await {
                     Ok(messages) if messages.is_empty() => {
                         println!("No messages in this conversation.")
                     }
@@ -275,37 +275,71 @@ pub async fn run() -> Result<()> {
                             };
                             let status = match message.status {
                                 pal2pal_core::storage::MessageStatus::Pending => "pending",
+                                pal2pal_core::storage::MessageStatus::Sending => "sending",
+                                pal2pal_core::storage::MessageStatus::Retrying => "retrying",
                                 pal2pal_core::storage::MessageStatus::Delivered => "delivered",
+                                pal2pal_core::storage::MessageStatus::Failed => "failed",
                             };
+                            let content = message.attachment.as_ref().map_or_else(
+                                || message.body.clone(),
+                                |attachment| {
+                                    format!(
+                                        "[file: {} ({})]",
+                                        attachment.name,
+                                        transfer::format_size(attachment.size)
+                                    )
+                                },
+                            );
                             println!(
-                                "{} [{direction}, {status}] {}",
-                                message.created_at, message.body
+                                "{} {} [{direction}, {status}] {}",
+                                message.id, message.created_at, content
                             );
                         }
                     }
                     Err(error) => println!("Could not load history: {error:#}"),
                 }
             }
+            "pals" => {
+                for pal in core.pals.read().await.list() {
+                    println!("{}  {}", pal.pal_id, pal.profile.display_name);
+                }
+            }
             "share" => {
-                let path = unquote(rest);
+                let Some((pal_id, path)) = rest.split_once(char::is_whitespace) else {
+                    println!("usage: share <pal-id> <path-to-file>");
+                    println!();
+                    continue;
+                };
+                let pal_id = match pal_id.parse::<PalId>() {
+                    Ok(pal_id) => pal_id,
+                    Err(error) => {
+                        println!("Invalid Pal ID: {error}");
+                        println!();
+                        continue;
+                    }
+                };
+                let path = unquote(path);
                 if path.is_empty() {
-                    println!("usage: share <path-to-file>");
+                    println!("usage: share <pal-id> <path-to-file>");
                     println!();
                     continue;
                 }
                 println!("Hashing {path} (big files take a moment)...");
-                match transfers.share(Path::new(path)).await {
-                    Ok(ticket) => {
+                match core
+                    .send_file_attachment_to_pal(pal_id, Path::new(path))
+                    .await
+                {
+                    Ok(message) => {
                         println!(
-                            "Sharing {} ({})",
-                            ticket.offer.name,
-                            transfer::format_size(ticket.offer.size)
+                            "Queued file attachment {} as chat message {}.",
+                            message.attachment.as_ref().map_or_else(
+                                || "file".to_owned(),
+                                |attachment| attachment.name.clone()
+                            ),
+                            message.id
                         );
-                        println!("Offer id: {}", transfer::short_id(&ticket.offer.id));
-                        println!("Give this ticket to a Pal; they run `get <ticket>`:");
-                        println!("{}", ticket.encode());
                     }
-                    Err(error) => println!("Could not share: {error:#}"),
+                    Err(error) => println!("Could not send file attachment: {error:#}"),
                 }
             }
             "offers" => {
@@ -328,25 +362,35 @@ pub async fn run() -> Result<()> {
                 Err(error) => println!("Could not unshare: {error:#}"),
             },
             "get" => {
-                let (ticket_text, dest) = match rest.split_once(char::is_whitespace) {
-                    Some((ticket, dest)) => (ticket, unquote(dest)),
-                    None => (rest, ""),
-                };
-                if ticket_text.is_empty() {
-                    println!("usage: get <ticket> [folder-or-path]");
+                let Some((pal_id, remainder)) = rest.split_once(char::is_whitespace) else {
+                    println!("usage: get <pal-id> <message-id> [folder-or-path]");
                     println!();
                     continue;
-                }
-                let ticket = match OfferTicket::decode(ticket_text) {
-                    Ok(ticket) => ticket,
+                };
+                let mut attachment_args = remainder.trim_start().splitn(2, char::is_whitespace);
+                let Some(message_id) = attachment_args.next().filter(|id| !id.is_empty()) else {
+                    println!("usage: get <pal-id> <message-id> [folder-or-path]");
+                    println!();
+                    continue;
+                };
+                let dest = attachment_args
+                    .next()
+                    .map(str::trim)
+                    .map(unquote)
+                    .filter(|dest| !dest.is_empty());
+                let pal_id = match pal_id.parse::<PalId>() {
+                    Ok(pal_id) => pal_id,
                     Err(error) => {
-                        println!("Invalid ticket: {error:#}");
+                        println!("Invalid Pal ID: {error}");
                         println!();
                         continue;
                     }
                 };
-                let dest = (!dest.is_empty()).then(|| Path::new(dest));
-                match transfers.get(ticket, dest).await {
+                let dest = dest.map(Path::new);
+                match core
+                    .download_chat_attachment_for_pal(pal_id, message_id, dest)
+                    .await
+                {
                     Ok(id) => {
                         println!("Transfer #{id} started. Type `transfers` to see progress.");
                         if dest.is_none() {
