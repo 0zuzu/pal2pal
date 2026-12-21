@@ -6,6 +6,7 @@ import type {
   PendingRequest,
   Transfer
 } from "./types";
+import { DEFAULT_PREFERRED_PORT } from "./settings-defaults";
 
 const now = Math.floor(Date.now() / 1000);
 const avaId = "preview-pal-ava";
@@ -42,7 +43,7 @@ export const previewSnapshot: BootstrapSnapshot = {
     }
   ],
   config: {
-    network: { preferred_port: 24680 },
+    network: { preferred_port: DEFAULT_PREFERRED_PORT },
     files: { download_dir: null, auto_resume_downloads: true }
   },
   autoStartNetwork: false

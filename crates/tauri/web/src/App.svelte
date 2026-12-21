@@ -14,6 +14,11 @@
   } from "./lib/tauri";
   import { formatBytes, formatSpeed, inlineMarkdown, messageTime, percent, relativeTime, type DateTimePreferences } from "./lib/format";
   import { availableTimeZones, loadDateTimePreferences, saveDateTimePreferences } from "./lib/date-preferences";
+  import {
+    DEFAULT_DATE_TIME_PREFERENCES,
+    DEFAULT_PREFERRED_PORT,
+    DEFAULT_THEME
+  } from "./lib/settings-defaults";
   import type { ChatMessage, ChatEvent, Transfer } from "./lib/types";
   import {
     previewMessages,
@@ -39,7 +44,9 @@
   let ticketLabel = $state("");
   let ticketUses = $state(1);
   let ticketTtl = $state(24);
-  let port = $state(24680);
+  let port = $state(String(DEFAULT_PREFERRED_PORT));
+  let savedPort = $state(DEFAULT_PREFERRED_PORT);
+  let portError = $derived(validatePreferredPort(port));
   let settingsSearch = $state("");
   let advancedSettings = $state(false);
   type ThemePreference = "system" | "light" | "dark";
@@ -73,6 +80,20 @@
 
   function formatRecentDate(timestamp: number | null): string {
     return relativeTime(timestamp, dateTime);
+  }
+
+  function validatePreferredPort(value: string): string | null {
+    if (!/^\d{1,5}$/.test(value)) {
+      return "Enter a whole-number port from 1024 to 65535, or 0 for automatic selection.";
+    }
+    const numericPort = Number(value);
+    if (numericPort !== 0 && numericPort < 1024) {
+      return "Ports below 1024 are reserved. Use 0 for automatic selection or a port from 1024 to 65535.";
+    }
+    if (numericPort > 65535) {
+      return "Port numbers cannot exceed 65535.";
+    }
+    return null;
   }
 
   function saveDateTime(): void {
@@ -132,6 +153,10 @@
   function updateTheme(event: Event): void {
     const preference = (event.currentTarget as HTMLSelectElement).value;
     if (preference !== "system" && preference !== "light" && preference !== "dark") return;
+    setTheme(preference);
+  }
+
+  function setTheme(preference: ThemePreference): void {
     theme = preference;
     localStorage.setItem("pal2pal-theme", preference);
     if (preference === "system") document.documentElement.removeAttribute("data-theme");
@@ -139,6 +164,25 @@
     if (!isBrowserPreview) {
       void action(() => applyNativeWindowTheme(preference));
     }
+  }
+
+  function resetTheme(): void {
+    setTheme(DEFAULT_THEME);
+  }
+
+  function resetTimeZone(): void {
+    dateTime.timeZone = DEFAULT_DATE_TIME_PREFERENCES.timeZone;
+    saveDateTime();
+  }
+
+  function resetDateFormat(): void {
+    dateTime.dateFormat = DEFAULT_DATE_TIME_PREFERENCES.dateFormat;
+    saveDateTime();
+  }
+
+  function resetHourFormat(): void {
+    dateTime.hourFormat = DEFAULT_DATE_TIME_PREFERENCES.hourFormat;
+    saveDateTime();
   }
 
   function resizeComposer(): void {
@@ -384,7 +428,8 @@
       appState.meetingBadgeIds = previewRequests.map((request) => request.requestId);
     }
     void action(refreshTransfers);
-    port = snapshot.config.network.preferred_port;
+    port = String(snapshot.config.network.preferred_port);
+    savedPort = snapshot.config.network.preferred_port;
     const status = isBrowserPreview ? null : await action(() => commands.getNetworkStatus());
     if (status) appState.network = status;
     if (appState.pals.length) {
@@ -429,7 +474,8 @@
     if (!snapshot) return;
     updateSnapshot(snapshot);
     void action(refreshTransfers);
-    port = snapshot.config.network.preferred_port;
+    port = String(snapshot.config.network.preferred_port);
+    savedPort = snapshot.config.network.preferred_port;
     appState.page = "pals";
     if (offlinePreviewRequested || !snapshot.autoStartNetwork) {
       appState.network = { status: "offline", error: null };
@@ -779,7 +825,8 @@
     if (tab === "network" && !isBrowserPreview) {
       await action(async () => {
         const config = await commands.getConfig();
-        port = config.network.preferred_port;
+        port = String(config.network.preferred_port);
+        savedPort = config.network.preferred_port;
       });
     }
   }
@@ -855,13 +902,26 @@
   }
 
   async function savePorts(): Promise<void> {
+    if (portError !== null) return;
+    await persistPreferredPort(Number(port), "Network settings saved.");
+  }
+
+  async function resetPreferredPort(): Promise<void> {
+    await persistPreferredPort(DEFAULT_PREFERRED_PORT, "Network port reset to its default.");
+  }
+
+  async function persistPreferredPort(value: number, successMessage: string): Promise<void> {
     if (isBrowserPreview) {
+      port = String(value);
+      savedPort = value;
       appState.notice = "Preview only — network settings were not changed.";
       return;
     }
     await action(async () => {
-      await commands.setPreferredPort(Number(port));
-      appState.notice = "Network settings saved.";
+      await commands.setPreferredPort(value);
+      port = String(value);
+      savedPort = value;
+      appState.notice = successMessage;
     });
   }
 
@@ -1212,14 +1272,35 @@
               {:else if appState.settingsTab === "appearance"}
                 <div class="card-heading"><h2>Appearance</h2></div>
                 <div class="appearance-fields">
-                  <label class="theme-field">Theme<select value={theme} onchange={updateTheme}><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
-                  <label class="theme-field">Time zone<select value={dateTime.timeZone} onchange={updateTimeZone}><option value="system">System ({Intl.DateTimeFormat().resolvedOptions().timeZone})</option>{#each timeZones as zone}<option value={zone}>{zone}</option>{/each}</select></label>
-                  <label class="theme-field">Date format<select value={dateTime.dateFormat} onchange={updateDateFormat}><option value="system">System format</option><option value="month-first">MM/DD/YYYY</option><option value="day-first">DD/MM/YYYY</option><option value="iso">YYYY-MM-DD</option></select></label>
-                  <label class="theme-field">Hour format<select value={dateTime.hourFormat} onchange={updateHourFormat}><option value="system">System format</option><option value="12">12-hour</option><option value="24">24-hour</option></select></label>
+                  <div class="theme-field">
+                    <div class="setting-title"><label for="theme-setting">Theme</label>{#if theme !== DEFAULT_THEME}<button class="reset-setting" type="button" aria-label="Reset to default values" title="Reset to default values" onclick={resetTheme}>↶</button>{/if}</div>
+                    <select id="theme-setting" value={theme} onchange={updateTheme}><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>
+                  </div>
+                  <div class="theme-field">
+                    <div class="setting-title"><label for="timezone-setting">Time zone</label>{#if dateTime.timeZone !== DEFAULT_DATE_TIME_PREFERENCES.timeZone}<button class="reset-setting" type="button" aria-label="Reset to default values" title="Reset to default values" onclick={resetTimeZone}>↶</button>{/if}</div>
+                    <select id="timezone-setting" value={dateTime.timeZone} onchange={updateTimeZone}><option value="system">System ({Intl.DateTimeFormat().resolvedOptions().timeZone})</option>{#each timeZones as zone}<option value={zone}>{zone}</option>{/each}</select>
+                  </div>
+                  <div class="theme-field">
+                    <div class="setting-title"><label for="date-format-setting">Date format</label>{#if dateTime.dateFormat !== DEFAULT_DATE_TIME_PREFERENCES.dateFormat}<button class="reset-setting" type="button" aria-label="Reset to default values" title="Reset to default values" onclick={resetDateFormat}>↶</button>{/if}</div>
+                    <select id="date-format-setting" value={dateTime.dateFormat} onchange={updateDateFormat}><option value="system">System format</option><option value="month-first">MM/DD/YYYY</option><option value="day-first">DD/MM/YYYY</option><option value="iso">YYYY-MM-DD</option></select>
+                  </div>
+                  <div class="theme-field">
+                    <div class="setting-title"><label for="hour-format-setting">Hour format</label>{#if dateTime.hourFormat !== DEFAULT_DATE_TIME_PREFERENCES.hourFormat}<button class="reset-setting" type="button" aria-label="Reset to default values" title="Reset to default values" onclick={resetHourFormat}>↶</button>{/if}</div>
+                    <select id="hour-format-setting" value={dateTime.hourFormat} onchange={updateHourFormat}><option value="system">System format</option><option value="12">12-hour</option><option value="24">24-hour</option></select>
+                  </div>
                 </div>
                 <p class="muted appearance-note">System settings follow your device’s locale and time zone. Your choices are saved on this device.</p>
               {:else if appState.settingsTab === "network"}
-                <div class="card-heading"><h2>Network</h2></div><p class="muted">Choose a preferred port for your local endpoint. It is used for both IPv4 and IPv6. Set it to 0 to let the operating system choose.</p><div class="port-fields"><label>Preferred port<input type="number" min="0" max="65535" bind:value={port} /></label></div>{#if advancedSettings}<div class="advanced-note"><strong>Advanced</strong><p>Automatic port selection uses the operating system's available port. Changes apply when the endpoint next starts.</p></div>{/if}<button class="primary" onclick={() => void savePorts()}>Save settings</button>
+                <div class="card-heading"><h2>Network</h2></div><p class="muted">Choose a preferred port for your local endpoint. It is used for both IPv4 and IPv6. Set it to 0 to let the operating system choose.</p>
+                <div class="port-fields">
+                  <div class="port-setting">
+                    <div class="setting-title"><label for="preferred-port">Preferred port</label>{#if savedPort !== DEFAULT_PREFERRED_PORT || port !== String(DEFAULT_PREFERRED_PORT)}<button class="reset-setting" type="button" aria-label="Reset to default values" title="Reset to default values" onclick={() => void resetPreferredPort()}>↶</button>{/if}</div>
+                    <input id="preferred-port" type="text" inputmode="numeric" pattern="[0-9][0-9]?[0-9]?[0-9]?[0-9]?" bind:value={port} aria-invalid={portError !== null} aria-describedby={portError ? "preferred-port-error" : undefined} />
+                    {#if portError}<p id="preferred-port-error" class="field-error" role="alert">{portError}</p>{/if}
+                  </div>
+                </div>
+                {#if advancedSettings}<div class="advanced-note"><strong>Advanced</strong><p>Automatic port selection uses the operating system's available port. Changes apply when the endpoint next starts.</p></div>{/if}
+                <button class="primary" disabled={portError !== null} onclick={() => void savePorts()}>Save settings</button>
               {:else}
                 <div class="card-heading"><h2>{appState.settingsTab === "backups" ? "Backups" : appState.settingsTab === "cache" ? "Cache management" : "Monitor console"}</h2></div><div class="coming-soon"><span>✦</span><h3>Coming later</h3><p class="muted">This space is ready for future Pal2Pal features.</p></div>
               {/if}

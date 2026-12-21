@@ -1,11 +1,7 @@
 import type { DateTimePreferences } from "./format";
+import { DEFAULT_DATE_TIME_PREFERENCES } from "./settings-defaults";
 
 const STORAGE_KEY = "pal2pal-date-time-preferences";
-const defaults: DateTimePreferences = {
-  timeZone: "system",
-  dateFormat: "system",
-  hourFormat: "system"
-};
 
 type StoredPreferences = Partial<DateTimePreferences>;
 type IntlWithTimeZoneList = typeof Intl & {
@@ -25,21 +21,21 @@ function isTimeZone(value: string): boolean {
 export function loadDateTimePreferences(): DateTimePreferences {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (!saved) return { ...defaults };
+    if (!saved) return { ...DEFAULT_DATE_TIME_PREFERENCES };
     const parsed: StoredPreferences = JSON.parse(saved);
     return {
       timeZone: typeof parsed.timeZone === "string" && isTimeZone(parsed.timeZone)
         ? parsed.timeZone
-        : defaults.timeZone,
+        : DEFAULT_DATE_TIME_PREFERENCES.timeZone,
       dateFormat: parsed.dateFormat === "month-first" || parsed.dateFormat === "day-first" || parsed.dateFormat === "iso"
         ? parsed.dateFormat
-        : defaults.dateFormat,
+        : DEFAULT_DATE_TIME_PREFERENCES.dateFormat,
       hourFormat: parsed.hourFormat === "12" || parsed.hourFormat === "24"
         ? parsed.hourFormat
-        : defaults.hourFormat
+        : DEFAULT_DATE_TIME_PREFERENCES.hourFormat
     };
   } catch {
-    return { ...defaults };
+    return { ...DEFAULT_DATE_TIME_PREFERENCES };
   }
 }
 

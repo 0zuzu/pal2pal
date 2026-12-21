@@ -280,9 +280,15 @@ input:not([type="checkbox"]), textarea { padding: 9px 10px; border: 1px solid va
 .profile-settings p { margin: 0; font-size: 11px; }
 .settings-card > .muted { font-size: 11px; }
 .port-fields { display: flex; gap: 14px; margin: 18px 0; }
-.port-fields label { display: grid; flex: 1; gap: 7px; color: var(--muted); font-size: 10px; }
+.port-setting { display: grid; width: min(100%, 280px); flex: 1; gap: 7px; color: var(--muted); font-size: 10px; }
+.port-setting input { min-height: 36px; }
 .theme-field { display: grid; width: min(100%, 280px); gap: 8px; color: var(--muted); font-size: 11px; }
 .theme-field select { min-height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
+.setting-title { display: flex; min-height: 24px; align-items: center; justify-content: space-between; gap: 8px; }
+.setting-title label { flex: 1; }
+.reset-setting { display: grid; width: 24px; height: 24px; place-items: center; padding: 0; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--muted); font-size: 17px; line-height: 1; }
+.reset-setting:hover { border-color: var(--accent); color: var(--accent); }
+.port-setting .field-error { margin: 0; }
 .appearance-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; }
 .appearance-note { margin: 18px 0 0; font-size: 10px; }
 .advanced-note { margin: 0 0 16px; padding: 12px; border-radius: 8px; background: var(--surface-soft); font-size: 10px; }
